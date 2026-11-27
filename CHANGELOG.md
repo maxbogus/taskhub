@@ -17,6 +17,10 @@ All notable changes to this project are documented here. The format follows
   imports of one plan without scanning the whole project.
 - Alembic migration `c7d9e1f2a3b4`: `work_item.type` grows to varchar(11) for
   the new enum value.
+- **Run takeover (supersede):** `services/runs.py` archives a replaced run as a
+  whole; `meta.supersedes` from the exported plan triggers it during import,
+  `taskhub supersede-run` is the manual path, and declared-replaced files are
+  skipped so a stale directory cannot resurrect them.
 
 ### Changed
 
@@ -26,6 +30,11 @@ All notable changes to this project are documented here. The format follows
   not claimable and `change_status` rejects them.
 - Frontmatter import keeps `type`, `parent`, `relates_to` and nested `meta`
   instead of dropping them, and `description` is the body after the frontmatter.
+- `GET /api/projects/{slug}/items` accepts `include_requirements`, and the
+  dashboard shows a type badge plus a `requirements` toggle.
+- Archived rows are excluded from `evaluate_project`, metrics, economics and
+  the portfolio counters, so a replaced run keeps its history without doubling
+  the numbers.
 
 ## [0.2.0] — 2026-11-25
 

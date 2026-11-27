@@ -254,7 +254,7 @@ async def _supersede_run(
                     "run_id": run_id,
                     "superseded_by": by_run,
                     "dry_run": dry_run,
-                    "requirements": [{"id": item.id, "title": item.title} for item in rows],
+                    "nodes": [{"id": item.id, "title": item.title} for item in rows],
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -487,7 +487,7 @@ def main() -> None:
     import_backlog_parser.add_argument("--dry-run", action="store_true")
     import_backlog_parser.add_argument("--no-backup", action="store_true")
     supersede_parser = subparsers.add_parser(
-        "supersede-run", help="archive the requirements of a replaced ITSF run"
+        "supersede-run", help="archive every node of a replaced ITSF run"
     )
     supersede_parser.add_argument("--project", required=True)
     supersede_parser.add_argument("--run", required=True, help="meta.run_id to archive")

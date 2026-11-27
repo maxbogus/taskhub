@@ -24,6 +24,10 @@ class CollectReport:
             "created": 0,
             "updated": 0,
             "skipped": 0,
+            #: Nodes archived because a declared run was replaced.
+            "superseded": 0,
+            #: Files ignored because their run is declared replaced.
+            "skipped_superseded": 0,
             "errors": 0,
             "detached": 0,
         }
@@ -84,12 +88,14 @@ async def import_all(
             "created": payload["created"],
             "updated": payload["updated"],
             "skipped": payload["skipped"],
+            "superseded": payload["superseded"],
+            "skipped_superseded": payload["skipped_superseded"],
             "errors": len(payload["errors"]),
         }
         if payload["errors"]:
             entry["messages"] = payload["errors"][:10]
         report.projects.append(entry)
-        for key in ("created", "updated", "skipped"):
+        for key in ("created", "updated", "skipped", "superseded", "skipped_superseded"):
             report.totals[key] += int(payload[key])
         report.totals["errors"] += len(payload["errors"])
 

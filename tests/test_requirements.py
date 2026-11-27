@@ -30,6 +30,7 @@ from taskhub.repo.projects import create_project
 from taskhub.repo.work_items import create_item, list_items, next_item
 from taskhub.services.backlog_importer import import_backlog, parse_path
 from taskhub.services.claims import ClaimError, acquire_claim
+from taskhub.services.collect import import_all
 from taskhub.services.evaluation import evaluate_project
 from taskhub.services.gates import FlowError, change_status
 from taskhub.services.portfolio import portfolio_summary
@@ -180,6 +181,17 @@ def test_parse_frontmatter_keeps_requirement_fields(tmp_path: Path) -> None:
     assert requirement.acceptance_criteria == "- [ ] AC-1: текст сохраняется"
 
     assert parsed["itsf:run1:T-0"].type is WorkItemType.subtask
+
+
+def test_parse_path_recurses_into_run_directories(tmp_path: Path) -> None:
+    """`import-backlog --path docs/backlog` sees every run subdirectory."""
+    _seed(tmp_path)
+    _seed_run(tmp_path, "run2")
+
+    parsed = parse_path(tmp_path / "docs" / "backlog")
+
+    assert len(parsed) == 8
+    assert {task.meta["run_id"] for task in parsed} == {"run1", "run2"}
 
 
 def test_description_is_the_body_after_frontmatter(tmp_path: Path) -> None:
@@ -571,3 +583,20 @@ async def test_file_return_unarchives_item(session: AsyncSession, tmp_path: Path
     assert report.skipped_superseded == 0
     assert items["itsf:run1:FR-1"].archived_at is None
     assert items["itsf:run1:FR-1"].status is WorkStatus.backlog
+
+
+async def test_import_all_surfaces_the_takeover_counts(
+    session: AsyncSession, tmp_path: Path
+) -> None:
+    """Bulk import reports the takeover, so it is never a silent side effect."""
+    _seed(tmp_path)
+    project = await _project(session, tmp_path)
+    first = await import_all(session, [project], skip_backup=True)
+
+    _seed_run(tmp_path, "run2", supersedes=("run1",))
+    second = await import_all(session, [project], skip_backup=True)
+    third = await import_all(session, [project], skip_backup=True)
+
+    assert first.totals["superseded"] == 0
+    assert second.totals["superseded"] == 4
+    assert third.totals["skipped_superseded"] == 4

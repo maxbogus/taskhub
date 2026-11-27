@@ -72,6 +72,9 @@ is a graph node, not work:
   RICE, the forecast or portfolio counters;
 - it cannot be claimed and `change_status` rejects it — edit the upstream
   artifact instead;
+- a run can be replaced: `meta.supersedes` in the imported plan (or
+  `taskhub supersede-run`) archives the old run as a whole, so switching runs
+  does not double the backlog;
 - `evaluate_project(...).requirements.coverage` reports how many requirements
   are linked (`relates`) to open vs done work.
 

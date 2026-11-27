@@ -687,11 +687,16 @@ def parse_backlog_table(path: Path) -> list[ParsedTask]:
 
 
 def parse_path(path: Path) -> list[ParsedTask]:
-    """Parse a file or directory into normalised tasks."""
+    """Parse a file or directory into normalised tasks.
+
+    A directory is scanned recursively: `import-all` already walks
+    ``docs/backlog/**`` (one subdirectory per ITSF run), and an explicit path
+    that silently reads only the top level is a trap.
+    """
 
     if path.is_dir():
         results: list[ParsedTask] = []
-        for child in sorted(path.glob("*.md")):
+        for child in sorted(path.rglob("*.md")):
             results.extend(parse_path(child))
         return results
     if path.name == "BACKLOG.md" and path.parent.name == "tasks":

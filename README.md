@@ -223,6 +223,29 @@ report instead of silently dropped.
 uv run taskhub import-backlog --project my-project --path docs/backlog/itsf-auto-001
 ```
 
+### Switching runs (supersede)
+
+Ids are run-scoped (`itsf:<run-id>:*`), so a second run of the same idea would
+add a second full copy of the plan. The takeover is declared by the exporter and
+executed by the importer:
+
+```bash
+# framework side: the new run states which run it replaces
+make taskhub-export RUN=auto-001-b SUPERSEDES=auto-001 \
+  DEST=<project>/docs/backlog/itsf-auto-001-b
+```
+
+- `meta.supersedes` on every node carries the declaration; the import archives
+  the named run **as a whole** — requirements and work — with `status=archived`
+  plus `archived_at` and a decision note per node;
+- files of a declared-replaced run are skipped before the upsert, so a later
+  `import-all` over an old directory cannot resurrect it;
+- without a declaration nothing is archived, and the export warns that the
+  destination already holds another run;
+- `taskhub supersede-run --project <slug> --run <old> [--by <new>] [--dry-run]`
+  is the manual path; archived rows are invisible to `next_item`,
+  `evaluate_project`, metrics, economics and the portfolio counters.
+
 ## Project registry (M16)
 
 `Project.slug` is immutable; `Project.root_path` is the location. Discovery

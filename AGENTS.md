@@ -40,7 +40,7 @@ src/taskhub/
   services/portfolio.py  the `portfolio` pseudo-project (hidden, reserved slug)
   mcp/            server.py (FastMCP), tools.py, resources.py
   api/            main.py (FastAPI REST + dashboard), static/index.html
-  cli.py          `taskhub init-db|list-projects|mcp-config|import-templates|backup|import-backlog`
+  cli.py          `taskhub init-db|list-projects|mcp-config|import-templates|backup|import-backlog|supersede-run`
 tests/            pytest (async, in-memory/file SQLite)
 alembic/          async migrations
 ```
@@ -60,6 +60,8 @@ uv run taskhub archive-project --slug <slug> [--restore] [--force]
 uv run taskhub import-all --dry-run                      # preview collection
 uv run taskhub import-all                                # bulk backlog import
 uv run taskhub import-all --notes                        # tasks + ledgers/notes
+uv run taskhub import-backlog --project <slug> --path <file|dir>   # one plan, deterministic
+uv run taskhub supersede-run --project <slug> --run <old> [--by <new>] [--dry-run]
 uv run taskhub import-notes                              # ledgers/notes/memory only
 uv run taskhub export --format markdown --out out.md     # notes digest for posts
 uv run taskhub prices list                                # model prices
