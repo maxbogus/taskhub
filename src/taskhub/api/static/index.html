@@ -68,10 +68,14 @@ const num = (value) => {
   if (value === null || value === undefined) return "—";
   return Number(value).toLocaleString("en-US");
 };
+// Work and reference nodes share one table, so the type is a badge.
+const typeBadge = (value) => `<span class="pill">${esc(value || "task")}</span>`;
 const STATUSES = ["", "backlog", "ready", "in_progress", "blocked", "review", "done", "cancelled", "archived"];
 let allProjects = [];
 let current = null;
 let currentStatus = "";
+// Requirements are reference nodes: off by default, the same as the API.
+let showRequirements = false;
 
 // The API can be protected by a token (TASKHUB_TOKEN). When it is, the
 // dashboard asks for it once and keeps it for the session.
@@ -182,6 +186,8 @@ function renderCost(summary, series, rows) {
 
 function setStatus(value) { currentStatus = value; loadDetail(); }
 
+function setShowRequirements(value) { showRequirements = value; loadDetail(); }
+
 async function selectProject(slug) {
   current = slug;
   renderProjects($("filter") ? $("filter").value : "");
@@ -192,9 +198,10 @@ async function loadDetail() {
   if (!current) return;
   const slug = current;
   try {
-    const page = currentStatus
-      ? `?status=${encodeURIComponent(currentStatus)}&limit=200`
-      : "?limit=200";
+    const params = new URLSearchParams({ limit: "200" });
+    if (currentStatus) params.set("status", currentStatus);
+    if (showRequirements) params.set("include_requirements", "true");
+    const page = `?${params}`;
     const [status, items, claims, docs, summary, series, rows] = await Promise.all([
       api(`/api/projects/${slug}/status`),
       api(`/api/projects/${slug}/items${page}`),
@@ -216,9 +223,12 @@ async function loadDetail() {
       <div class="muted">CPI ${p.cpi ?? "—"} · SPI ${p.spi ?? "—"} · EAC ${p.eac_hours ?? "—"}h · forecast p50 ${f.p50 ?? "—"} / p90 ${f.p90 ?? "—"} days</div>
       ${renderCost(summary, series, rows)}
       <h2>Items (${items.length})</h2>
-      <div style="margin-bottom:8px"><select onchange="setStatus(this.value)">${options}</select></div>
-      <table><tr><th>status</th><th>p</th><th>title</th><th>estimate</th></tr>
-      ${items.map(i => `<tr><td>${i.status}</td><td>${i.priority}</td><td>${i.title}</td><td>${i.estimate_hours ?? "—"}</td></tr>`).join("")}</table>
+      <div style="margin-bottom:8px;display:flex;gap:12px;align-items:center">
+        <select onchange="setStatus(this.value)">${options}</select>
+        <label class="muted"><input type="checkbox" ${showRequirements ? "checked" : ""} onchange="setShowRequirements(this.checked)" /> requirements</label>
+      </div>
+      <table><tr><th>status</th><th>type</th><th>p</th><th>title</th><th>estimate</th></tr>
+      ${items.map(i => `<tr><td>${esc(i.status)}</td><td>${typeBadge(i.type)}</td><td>${esc(i.priority)}</td><td>${esc(i.title)}</td><td>${i.estimate_hours ?? "—"}</td></tr>`).join("")}</table>
       <h2>Active claims (${claims.length})</h2>
       <div>${claims.map(c => `<span class="pill">${(c.agent || {}).name || c.agent_id} → ${(c.item || {}).title || c.work_item_id}</span>`).join("") || '<span class="muted">none</span>'}</div>
       <h2>Documents (${docs.length})</h2>

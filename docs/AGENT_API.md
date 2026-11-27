@@ -40,6 +40,17 @@ registered root, so an agent does not need to know slugs at all.
 | `move_project` | `slug`, `root`, `dry_run?` | re-pointed project (work items stay) |
 | `archive_project` | `slug`, `force?`, `restore?` | soft archive; refuses to hide work items without `force` |
 
+## REST mirror
+
+The dashboard is served by a read-only REST mirror of the tools. It accepts the
+same filters, so a script can ask the same questions as an agent:
+
+| Endpoint | Query | Content |
+|---|---|---|
+| `GET /api/projects` | — | per-status counters (requirements excluded) |
+| `GET /api/projects/{slug}/items` | `status`, `limit`, `include_requirements` | work items; requirements hidden unless `include_requirements=true` |
+| `GET /api/projects/{slug}/status` | — | EVM, forecast and health snapshot |
+
 ## Resources
 
 | URI | Content |

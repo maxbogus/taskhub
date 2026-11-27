@@ -10,7 +10,7 @@ from httpx import ASGITransport, AsyncClient
 
 from taskhub.api.main import app
 from taskhub.db import dispose_engine, init_db, session_scope
-from taskhub.models import DocType, WorkStatus
+from taskhub.models import DocType, WorkItemType, WorkStatus
 from taskhub.repo.projects import create_project
 from taskhub.repo.work_items import create_item
 from taskhub.services.documents import upsert_document
@@ -30,6 +30,13 @@ async def client(monkeypatch, tmp_path: Path) -> AsyncIterator[AsyncClient]:
             project_id=project.id,
             title="Second task",
             status=WorkStatus.ready,
+        )
+        # A reference node: hidden from the work list unless asked for.
+        await create_item(
+            session,
+            project_id=project.id,
+            title="FR-1: login",
+            type=WorkItemType.requirement,
         )
         await upsert_document(
             session,
@@ -170,3 +177,22 @@ async def test_project_status_includes_money_progress(client: AsyncClient) -> No
 
     assert response.status_code == 200
     assert "progress_money" in response.json()
+
+
+async def test_items_hide_requirements_by_default(client: AsyncClient) -> None:
+    """Requirements are reference nodes, not work: REST hides them."""
+    response = await client.get("/api/projects/demo/items")
+
+    assert response.status_code == 200
+    titles = [item["title"] for item in response.json()]
+    assert "FR-1: login" not in titles
+    assert "First task" in titles
+
+
+async def test_items_include_requirements_when_asked(client: AsyncClient) -> None:
+    """``include_requirements=true`` mirrors the MCP tool contract."""
+    response = await client.get("/api/projects/demo/items?include_requirements=true")
+
+    assert response.status_code == 200
+    items = {item["title"]: item["type"] for item in response.json()}
+    assert items["FR-1: login"] == "requirement"

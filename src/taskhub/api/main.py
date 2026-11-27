@@ -120,11 +120,22 @@ async def api_project_status(slug: str) -> dict[str, Any]:
 
 @app.get("/api/projects/{slug}/items")
 async def api_project_items(
-    slug: str, status: str | None = None, limit: int = 100
+    slug: str,
+    status: str | None = None,
+    limit: int = 100,
+    include_requirements: bool = False,
 ) -> list[dict[str, Any]]:
-    """Work items for a project, optionally filtered by status."""
+    """Work items for a project, optionally filtered by status.
 
-    return await _guard(tools.list_tasks(slug, status=status, limit=limit))
+    Requirements are reference nodes, so they stay hidden unless
+    ``include_requirements`` is set — the same contract as the MCP tool.
+    """
+
+    return await _guard(
+        tools.list_tasks(
+            slug, status=status, limit=limit, include_requirements=include_requirements
+        )
+    )
 
 
 @app.get("/api/projects/{slug}/documents")
