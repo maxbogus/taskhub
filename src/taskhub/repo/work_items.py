@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from taskhub.models import (
+    DEPENDENCY_SOURCE_MANUAL,
     Claim,
     Dependency,
     DependencyType,
@@ -145,9 +146,17 @@ async def add_dependency(
     to_id: str,
     type: DependencyType = DependencyType.blocked_by,
 ) -> Dependency:
+    """Create an edge on behalf of a human/MCP caller.
+
+    The edge is marked ``manual`` so the backlog importer never reconciles it
+    away: only edges the importer created itself are its to delete.
+    """
+
     if from_id == to_id:
         raise ValueError("an item cannot depend on itself")
-    dependency = Dependency(from_id=from_id, to_id=to_id, type=type)
+    dependency = Dependency(
+        from_id=from_id, to_id=to_id, type=type, source=DEPENDENCY_SOURCE_MANUAL
+    )
     session.add(dependency)
     await session.flush()
     return dependency

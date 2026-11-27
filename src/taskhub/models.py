@@ -69,6 +69,14 @@ class DependencyType(enum.StrEnum):
     duplicates = "duplicates"
 
 
+#: Provenance of a ``Dependency`` edge. The importer owns the edges it created
+#: (``itsf-import``) and may reconcile them; anything else is a human decision
+#: and must survive a re-import. ``NULL`` means the row predates the column, so
+#: its origin cannot be proven — such a row is left alone as well.
+DEPENDENCY_SOURCE_IMPORT = "itsf-import"
+DEPENDENCY_SOURCE_MANUAL = "manual"
+
+
 class NoteKind(enum.StrEnum):
     attempt = "attempt"
     blocker = "blocker"
@@ -231,6 +239,9 @@ class Dependency(Base):
     type: Mapped[DependencyType] = mapped_column(
         _enum(DependencyType), default=DependencyType.blocked_by
     )
+    #: Who created the edge: ``itsf-import``, ``manual``, or ``NULL`` when the
+    #: row predates the column (origin unknown, never reconciled automatically).
+    source: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     from_item: Mapped[WorkItem] = relationship(foreign_keys=[from_id], back_populates="outgoing")
     to_item: Mapped[WorkItem] = relationship(foreign_keys=[to_id], back_populates="incoming")

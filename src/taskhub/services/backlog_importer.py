@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from taskhub import sources
 from taskhub.models import (
+    DEPENDENCY_SOURCE_IMPORT,
     Dependency,
     DependencyType,
     Project,
@@ -861,8 +862,11 @@ async def _sync_links(
 ) -> None:
     """Reconcile imported edges: add missing ones, drop the ones the plan dropped.
 
-    Deletion is scoped to pairs where **both** endpoints came from this import:
-    a manual link to an item outside the plan must survive a re-import.
+    Only edges this importer owns are reconciled. A link added by a human
+    (``source == manual``) and a row without provenance (created before the
+    column existed) are left alone: the file does not own them, and deleting an
+    unprovable row is worse than keeping one stale edge. Deletion is
+    additionally scoped to pairs where **both** endpoints came from this import.
     """
 
     imported_ids = {item.id for item in items.values()}
@@ -882,6 +886,8 @@ async def _sync_links(
     }
 
     for edge in existing:
+        if edge.source != DEPENDENCY_SOURCE_IMPORT:
+            continue
         pair = (edge.from_id, edge.to_id)
         if edge.from_id not in imported_ids:
             continue
@@ -891,9 +897,23 @@ async def _sync_links(
             await session.delete(edge)
 
     for from_id, to_id in sorted(blocked - existing_blocked):
-        session.add(Dependency(from_id=from_id, to_id=to_id, type=DependencyType.blocked_by))
+        session.add(
+            Dependency(
+                from_id=from_id,
+                to_id=to_id,
+                type=DependencyType.blocked_by,
+                source=DEPENDENCY_SOURCE_IMPORT,
+            )
+        )
     for from_id, to_id in sorted(relates - existing_relates):
-        session.add(Dependency(from_id=from_id, to_id=to_id, type=DependencyType.relates))
+        session.add(
+            Dependency(
+                from_id=from_id,
+                to_id=to_id,
+                type=DependencyType.relates,
+                source=DEPENDENCY_SOURCE_IMPORT,
+            )
+        )
 
 
 def _report_cycles(

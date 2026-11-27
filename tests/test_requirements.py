@@ -18,6 +18,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from taskhub.models import (
+    DEPENDENCY_SOURCE_IMPORT,
+    DEPENDENCY_SOURCE_MANUAL,
     Dependency,
     DependencyType,
     Note,
@@ -27,7 +29,7 @@ from taskhub.models import (
     WorkStatus,
 )
 from taskhub.repo.projects import create_project
-from taskhub.repo.work_items import create_item, list_items, next_item
+from taskhub.repo.work_items import add_dependency, create_item, list_items, next_item
 from taskhub.services.backlog_importer import import_backlog, parse_path
 from taskhub.services.claims import ClaimError, acquire_claim
 from taskhub.services.collect import import_all
@@ -271,6 +273,80 @@ async def test_stale_dependency_removed_on_reimport(session: AsyncSession, tmp_p
         if edge.type is DependencyType.blocked_by and edge.to_id == items["itsf:run1:T-1"].id
     ]
     assert blocked == []
+
+
+async def test_import_sets_edge_source(session: AsyncSession, tmp_path: Path) -> None:
+    """Every imported edge records where it came from.
+
+    Without provenance a re-import cannot tell its own edges from a human's, so
+    it has to choose between keeping stale links and deleting hand-made ones.
+    """
+    _seed(tmp_path)
+    project = await _project(session, tmp_path)
+
+    await import_backlog(session, project, skip_backup=True)
+    await session.commit()
+
+    edges = list((await session.execute(select(Dependency))).scalars().all())
+    assert edges
+    assert {edge.source for edge in edges} == {DEPENDENCY_SOURCE_IMPORT}
+
+
+async def test_manual_edge_survives_reimport(session: AsyncSession, tmp_path: Path) -> None:
+    """A link a human added must not be swept away by the next import."""
+    _seed(tmp_path)
+    project = await _project(session, tmp_path)
+    await import_backlog(session, project, skip_backup=True)
+    await session.commit()
+    items = await _items(session, project.id)
+
+    await add_dependency(
+        session,
+        from_id=items["itsf:run1:T-0"].id,
+        to_id=items["itsf:run1:FR-1"].id,
+        type=DependencyType.relates,
+    )
+    await session.commit()
+
+    await import_backlog(session, project, skip_backup=True)
+    await session.commit()
+
+    edges = list((await session.execute(select(Dependency))).scalars().all())
+    manual = [edge for edge in edges if edge.source == DEPENDENCY_SOURCE_MANUAL]
+    assert [(edge.from_id, edge.to_id) for edge in manual] == [
+        (items["itsf:run1:T-0"].id, items["itsf:run1:FR-1"].id)
+    ]
+
+
+async def test_legacy_edge_without_source_survives_reimport(
+    session: AsyncSession, tmp_path: Path
+) -> None:
+    """Edges made before provenance existed cannot be attributed.
+
+    Deleting an unprovable row is worse than keeping one stale edge: the row may
+    be a human's only record of the link.
+    """
+    _seed(tmp_path)
+    project = await _project(session, tmp_path)
+    await import_backlog(session, project, skip_backup=True)
+    await session.commit()
+    items = await _items(session, project.id)
+
+    session.add(
+        Dependency(
+            from_id=items["itsf:run1:T-0"].id,
+            to_id=items["itsf:run1:BR-1"].id,
+            type=DependencyType.relates,
+        )
+    )
+    await session.commit()
+
+    await import_backlog(session, project, skip_backup=True)
+    await session.commit()
+
+    edges = list((await session.execute(select(Dependency))).scalars().all())
+    legacy = [(edge.from_id, edge.to_id) for edge in edges if edge.source is None]
+    assert legacy == [(items["itsf:run1:T-0"].id, items["itsf:run1:BR-1"].id)]
 
 
 async def test_orphan_parent_is_reported(session: AsyncSession, tmp_path: Path) -> None:
