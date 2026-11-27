@@ -32,6 +32,7 @@ from taskhub.services.projects import audit_projects as audit_projects_service
 from taskhub.services.projects import move_project as move_project_service
 from taskhub.services.projects import register_projects as register_projects_service
 from taskhub.services.projects import sync_projects as sync_projects_service
+from taskhub.services.runs import supersede_run as supersede_run_service
 from taskhub.services.templates import (
     DEFAULT_TEMPLATE_SOURCES,
     import_templates,
@@ -227,6 +228,38 @@ async def _import_backlog(
         payload["project"] = project.slug
         payload["dry_run"] = dry_run
         print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+async def _supersede_run(
+    project_slug: str,
+    run_id: str,
+    by_run: str | None,
+    dry_run: bool,
+) -> None:
+    """Archive the requirements of one ITSF run; the replacing run stays visible."""
+
+    async with session_scope() as session:
+        project = await get_project_by_slug(session, project_slug)
+        if project is None:
+            raise SystemExit(f"project '{project_slug}' not found")
+        rows = await supersede_run_service(
+            session, project.id, run_id, by_run=by_run, dry_run=dry_run
+        )
+        if not dry_run:
+            await session.commit()
+        print(
+            json.dumps(
+                {
+                    "project": project.slug,
+                    "run_id": run_id,
+                    "superseded_by": by_run,
+                    "dry_run": dry_run,
+                    "requirements": [{"id": item.id, "title": item.title} for item in rows],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
 
 
 async def _import_notes(dry_run: bool, skip_backup: bool, include_memory: bool) -> None:
@@ -453,6 +486,13 @@ def main() -> None:
     import_backlog_parser.add_argument("--path", default=None)
     import_backlog_parser.add_argument("--dry-run", action="store_true")
     import_backlog_parser.add_argument("--no-backup", action="store_true")
+    supersede_parser = subparsers.add_parser(
+        "supersede-run", help="archive the requirements of a replaced ITSF run"
+    )
+    supersede_parser.add_argument("--project", required=True)
+    supersede_parser.add_argument("--run", required=True, help="meta.run_id to archive")
+    supersede_parser.add_argument("--by", default=None, help="run that replaced it")
+    supersede_parser.add_argument("--dry-run", action="store_true")
     notes_parser = subparsers.add_parser(
         "import-notes", help="import ledgers and notes for all projects"
     )
@@ -528,6 +568,8 @@ def main() -> None:
         asyncio.run(_import_all(args.dry_run, args.no_backup, args.project, args.notes))
     elif args.command == "import-backlog":
         asyncio.run(_import_backlog(args.project, args.path, args.dry_run, args.no_backup))
+    elif args.command == "supersede-run":
+        asyncio.run(_supersede_run(args.project, args.run, args.by, args.dry_run))
     elif args.command == "import-notes":
         asyncio.run(_import_notes(args.dry_run, args.no_backup, not args.no_memory))
     elif args.command == "portfolio":

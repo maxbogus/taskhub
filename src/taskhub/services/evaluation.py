@@ -136,8 +136,17 @@ async def evaluate_project(
 ) -> dict[str, Any]:
     """Evaluate a project on one snapshot: RICE, EVM, forecast and health."""
 
+    # Archived rows are invisible everywhere (M29): a superseded run must not
+    # inflate coverage, EVM or the item counters.
     all_items = list(
-        (await session.execute(select(WorkItem).where(WorkItem.project_id == project.id)))
+        (
+            await session.execute(
+                select(WorkItem).where(
+                    WorkItem.project_id == project.id,
+                    WorkItem.archived_at.is_(None),
+                )
+            )
+        )
         .scalars()
         .all()
     )

@@ -418,7 +418,14 @@ async def economics_summary(
         items = [
             item
             for item in (
-                (await session.execute(select(WorkItem).where(WorkItem.project_id == project.id)))
+                (
+                    await session.execute(
+                        select(WorkItem).where(
+                            WorkItem.project_id == project.id,
+                            WorkItem.archived_at.is_(None),
+                        )
+                    )
+                )
                 .scalars()
                 .all()
             )

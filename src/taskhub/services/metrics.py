@@ -57,12 +57,20 @@ async def collect_project_metrics(session: AsyncSession, project_id: str) -> Pro
     items = [
         item
         for item in (
-            (await session.execute(select(WorkItem).where(WorkItem.project_id == project_id)))
+            (
+                await session.execute(
+                    select(WorkItem).where(
+                        WorkItem.project_id == project_id,
+                        WorkItem.archived_at.is_(None),
+                    )
+                )
+            )
             .scalars()
             .all()
         )
         # Requirements are reference nodes: they carry no effort and must not
-        # inflate project metrics.
+        # inflate project metrics. Archived nodes are history (M29): a replaced
+        # run must not add its hours to the current picture.
         if item.type is not WorkItemType.requirement
     ]
 

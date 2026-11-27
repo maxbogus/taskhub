@@ -35,6 +35,7 @@ from taskhub.models import (
 )
 from taskhub.repo.work_items import create_item
 from taskhub.services.backup import create_backup
+from taskhub.services.runs import supersede_run
 
 STATUS_BY_DIR = {
     "active": WorkStatus.in_progress,
@@ -101,6 +102,10 @@ class ImportReport:
     created: int = 0
     updated: int = 0
     skipped: int = 0
+    #: Nodes archived because the import declared their run replaced.
+    superseded: int = 0
+    #: Files skipped because their run is declared replaced by this import.
+    skipped_superseded: int = 0
     errors: list[str] = field(default_factory=list)
     items: list[dict[str, Any]] = field(default_factory=list)
 
@@ -109,6 +114,8 @@ class ImportReport:
             "created": self.created,
             "updated": self.updated,
             "skipped": self.skipped,
+            "superseded": self.superseded,
+            "skipped_superseded": self.skipped_superseded,
             "errors": self.errors,
             "items": self.items,
         }
@@ -732,6 +739,27 @@ def _relative_ref(path: Path, root: Path, external_id: str) -> str:
     return f"{relative}:{external_id}"
 
 
+def _declared_supersedes(parsed: list[ParsedTask]) -> dict[str, str]:
+    """Map a superseded run id to the run that declares the replacement.
+
+    The declaration travels inside the artifact (``meta.supersedes`` written by
+    the ITSF exporter), so the intent is visible in git and works through
+    ``import-all`` without a flag. Guessing from ``meta.run_id`` alone is
+    deliberately not done: importing an old run for an audit must not archive
+    the current one.
+    """
+
+    declared: dict[str, str] = {}
+    for task in parsed:
+        raw = task.meta.get("supersedes")
+        runs = [str(item).strip() for item in raw] if isinstance(raw, list) else []
+        own = str(task.meta.get("run_id") or "").strip()
+        for run_id in runs:
+            if run_id and run_id != own:
+                declared.setdefault(run_id, own)
+    return declared
+
+
 def _apply_fields(item: WorkItem, task: ParsedTask, root: Path, now: datetime) -> bool:
     """Update an existing item; return True when anything changed."""
 
@@ -749,6 +777,13 @@ def _apply_fields(item: WorkItem, task: ParsedTask, root: Path, now: datetime) -
         if getattr(item, field_name) != value:
             setattr(item, field_name, value)
             changed = True
+
+    # The file is the source of truth: a requirement brought back into work is
+    # visible again. Clearing only the status would leave a broken archive — M29
+    # defines the archive as status *and* archived_at together.
+    if task.status is not WorkStatus.archived and item.archived_at is not None:
+        item.archived_at = None
+        changed = True
 
     meta = dict(item.meta or {})
     meta.update(
@@ -936,6 +971,15 @@ async def import_backlog(
         except Exception as exc:
             report.errors.append(f"{source_item.path}: {exc}")
 
+    # A superseded run is skipped before the upsert: its files may still sit in
+    # the scanned directory, and re-applying them would resurrect archived nodes
+    # with a status from the file.
+    declared = _declared_supersedes(parsed)
+    if declared:
+        kept = [task for task in parsed if str(task.meta.get("run_id") or "") not in declared]
+        report.skipped_superseded = len(parsed) - len(kept)
+        parsed = kept
+
     if not dry_run and not skip_backup:
         await create_backup(backup_dir=backup_dir)
 
@@ -1006,8 +1050,26 @@ async def import_backlog(
         await _sync_links(session, parsed, item_by_external_id)
         _report_cycles(parsed, item_by_external_id, report)
         await session.commit()
+        await _archive_superseded(session, project.id, declared, report)
 
     return report
+
+
+async def _archive_superseded(
+    session: AsyncSession,
+    project_id: str,
+    declared: dict[str, str],
+    report: ImportReport,
+) -> None:
+    """Archive every node of the runs this import declared replaced."""
+
+    if not declared:
+        return
+    for run_id, by_run in sorted(declared.items()):
+        archived = await supersede_run(session, project_id, run_id, by_run=by_run)
+        report.superseded += len(archived)
+    if report.superseded:
+        await session.commit()
 
 
 # --------------------------------------------------------------- parsers

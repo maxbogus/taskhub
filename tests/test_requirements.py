@@ -17,7 +17,15 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from taskhub.models import Dependency, DependencyType, WorkItem, WorkItemType, WorkStatus
+from taskhub.models import (
+    Dependency,
+    DependencyType,
+    Note,
+    NoteKind,
+    WorkItem,
+    WorkItemType,
+    WorkStatus,
+)
 from taskhub.repo.projects import create_project
 from taskhub.repo.work_items import create_item, list_items, next_item
 from taskhub.services.backlog_importer import import_backlog, parse_path
@@ -25,6 +33,7 @@ from taskhub.services.claims import ClaimError, acquire_claim
 from taskhub.services.evaluation import evaluate_project
 from taskhub.services.gates import FlowError, change_status
 from taskhub.services.portfolio import portfolio_summary
+from taskhub.services.runs import supersede_run
 
 BR = """---
 id: itsf:run1:BR-1
@@ -119,6 +128,21 @@ def _seed(tmp_path: Path) -> None:
     _write(directory / "FR-1.md", FR)
     _write(directory / "T-0.md", TASK_ZERO)
     _write(directory / "T-1.md", TASK)
+
+
+def _seed_run(tmp_path: Path, run_id: str, supersedes: tuple[str, ...] = ()) -> Path:
+    """Write the same four nodes under another run id, optionally declaring a takeover."""
+
+    directory = tmp_path / "docs" / "backlog" / f"itsf-{run_id}"
+    declaration = ""
+    if supersedes:
+        declaration = "  supersedes: [" + ", ".join(supersedes) + "]\n"
+    for name, text in (("BR-1.md", BR), ("FR-1.md", FR), ("T-0.md", TASK_ZERO), ("T-1.md", TASK)):
+        body = text.replace("run1", run_id)
+        if declaration:
+            body = body.replace(f"  run_id: {run_id}\n", f"  run_id: {run_id}\n{declaration}")
+        _write(directory / name, body)
+    return directory
 
 
 async def _items(session: AsyncSession, project_id: str) -> dict[str, WorkItem]:
@@ -401,3 +425,149 @@ async def test_portfolio_reports_requirements_separately(
 
     assert summary["items"] == 1
     assert summary["requirements"] == 1
+
+
+async def test_supersede_archives_previous_run(session: AsyncSession, tmp_path: Path) -> None:
+    """A declared takeover archives the whole old run: requirements and work."""
+    _seed(tmp_path)
+    project = await _project(session, tmp_path)
+    await import_backlog(session, project, skip_backup=True)
+
+    _seed_run(tmp_path, "run2", supersedes=("run1",))
+    report = await import_backlog(session, project, skip_backup=True)
+    await session.commit()
+
+    assert report.superseded == 4
+    items = list((await session.execute(select(WorkItem))).scalars().all())
+    old = [item for item in items if item.meta.get("run_id") == "run1"]
+    new = [item for item in items if item.meta.get("run_id") == "run2"]
+    assert len(old) == 4 and len(new) == 4
+    for item in old:
+        assert item.status is WorkStatus.archived
+        assert item.archived_at is not None
+    assert all(item.archived_at is None for item in new)
+
+
+async def test_reimport_of_superseded_run_does_not_resurrect(
+    session: AsyncSession, tmp_path: Path
+) -> None:
+    """Stale files stay on disk; the importer must not bring them back."""
+    _seed(tmp_path)
+    project = await _project(session, tmp_path)
+    await import_backlog(session, project, skip_backup=True)
+    _seed_run(tmp_path, "run2", supersedes=("run1",))
+    await import_backlog(session, project, skip_backup=True)
+    await session.commit()
+
+    report = await import_backlog(session, project, skip_backup=True)
+    await session.commit()
+
+    assert report.skipped_superseded == 4
+    assert report.superseded == 0
+    items = list((await session.execute(select(WorkItem))).scalars().all())
+    old = [item for item in items if item.meta.get("run_id") == "run1"]
+    assert all(item.status is WorkStatus.archived for item in old)
+    assert all(item.archived_at is not None for item in old)
+
+
+async def test_without_declaration_old_run_stays_visible(
+    session: AsyncSession, tmp_path: Path
+) -> None:
+    """Silence is not a takeover: a second run alone archives nothing."""
+    _seed(tmp_path)
+    project = await _project(session, tmp_path)
+    await import_backlog(session, project, skip_backup=True)
+
+    _seed_run(tmp_path, "run2")
+    report = await import_backlog(session, project, skip_backup=True)
+    await session.commit()
+
+    assert report.superseded == 0
+    assert report.skipped_superseded == 0
+    archived = list(
+        (await session.execute(select(WorkItem).where(WorkItem.archived_at.is_not(None))))
+        .scalars()
+        .all()
+    )
+    assert archived == []
+
+
+async def test_supersede_run_dry_run_reports_without_writing(
+    session: AsyncSession, tmp_path: Path
+) -> None:
+    """`supersede-run --dry-run` lists the nodes and changes nothing."""
+    _seed(tmp_path)
+    project = await _project(session, tmp_path)
+    await import_backlog(session, project, skip_backup=True)
+
+    preview = await supersede_run(session, project.id, "run1", by_run="run2", dry_run=True)
+    assert len(preview) == 4
+    assert all(item.status is not WorkStatus.archived for item in preview)
+
+    archived = await supersede_run(session, project.id, "run1", by_run="run2")
+    await session.commit()
+    assert len(archived) == 4
+    notes = list(
+        (
+            await session.execute(
+                select(Note).where(
+                    Note.work_item_id == archived[0].id, Note.kind == NoteKind.decision
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert notes and notes[0].meta["superseded_by"] == "run2"
+
+
+async def test_evaluation_counts_only_current_run(session: AsyncSession, tmp_path: Path) -> None:
+    """The superseded run keeps its history; the numbers follow the new run."""
+    _seed(tmp_path)
+    project = await _project(session, tmp_path)
+    await import_backlog(session, project, skip_backup=True)
+    _seed_run(tmp_path, "run2", supersedes=("run1",))
+    await import_backlog(session, project, skip_backup=True)
+    await session.commit()
+
+    evaluation = await evaluate_project(session, project, n_iterations=50, random_seed=42)
+
+    assert evaluation["requirements"]["total"] == 2
+    assert evaluation["progress"]["budget_at_completion_hours"] == 20.0
+    assert evaluation["items"]["total"] == 2
+
+
+async def test_portfolio_requirements_excludes_archived(
+    session: AsyncSession, tmp_path: Path
+) -> None:
+    """A replaced run is history, not a live portfolio count."""
+    _seed(tmp_path)
+    project = await _project(session, tmp_path)
+    await import_backlog(session, project, skip_backup=True)
+    _seed_run(tmp_path, "run2", supersedes=("run1",))
+    await import_backlog(session, project, skip_backup=True)
+    await session.commit()
+
+    summary = await portfolio_summary(session)
+
+    assert summary["requirements"] == 2
+    assert summary["items"] == 2
+
+
+async def test_file_return_unarchives_item(session: AsyncSession, tmp_path: Path) -> None:
+    """The file is the source of truth: an import without a takeover revives a node."""
+    _seed(tmp_path)
+    project = await _project(session, tmp_path)
+    await import_backlog(session, project, skip_backup=True)
+    await supersede_run(session, project.id, "run1", by_run="run2")
+    await session.commit()
+
+    report = await import_backlog(
+        session, project, source_path=_plan_dir(tmp_path), skip_backup=True
+    )
+    await session.commit()
+
+    items = await _items(session, project.id)
+    assert report.skipped_superseded == 0
+    assert items["itsf:run1:FR-1"].archived_at is None
+    assert items["itsf:run1:FR-1"].status is WorkStatus.backlog

@@ -99,6 +99,7 @@ async def portfolio_summary(session: AsyncSession) -> dict[str, Any]:
                 .where(
                     WorkItem.project_id.in_(project_ids),
                     WorkItem.type != WorkItemType.requirement,
+                    WorkItem.archived_at.is_(None),
                 )
                 .group_by(WorkItem.status)
             )
@@ -111,6 +112,8 @@ async def portfolio_summary(session: AsyncSession) -> dict[str, Any]:
                     select(func.count(WorkItem.id)).where(
                         WorkItem.project_id.in_(project_ids),
                         WorkItem.type == WorkItemType.requirement,
+                        # A superseded run stays as history, not as a live count.
+                        WorkItem.archived_at.is_(None),
                     )
                 )
             ).scalar_one()
