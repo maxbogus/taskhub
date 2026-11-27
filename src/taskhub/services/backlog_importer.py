@@ -86,6 +86,10 @@ class ParsedTask:
     estimate_hours: float | None = None
     rice: dict[str, float] | None = None
     depends_on: list[str] = field(default_factory=list)
+    #: External id of the parent node (WBS container or BR for a requirement).
+    parent_external_id: str | None = None
+    #: External ids this item relates to (e.g. a task → its FR/NFR nodes).
+    relates_to: list[str] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
     acceptance_criteria: str | None = None
     type: WorkItemType = WorkItemType.task
@@ -307,6 +311,68 @@ def _split_depends(value: Any) -> list[str]:
     return []
 
 
+def _type_from(value: Any) -> WorkItemType:
+    """Map a frontmatter ``type`` to a work item type (unknown → task)."""
+
+    if isinstance(value, str):
+        try:
+            return WorkItemType(value.strip().lower())
+        except ValueError:
+            return WorkItemType.task
+    return WorkItemType.task
+
+
+def _optional_external_id(value: Any) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _acceptance_criteria_from(front: dict[str, Any], text: str) -> str | None:
+    """Read acceptance criteria from the frontmatter key or a markdown section."""
+
+    raw = front.get("acceptance_criteria") or front.get("verification")
+    if isinstance(raw, list):
+        entries: list[str] = []
+        for entry in raw:
+            if isinstance(entry, dict):
+                # YAML turns ``- AC-1: текст`` into ``{"AC-1": "текст"}``.
+                entries.extend(f"{key}: {value}" for key, value in entry.items())
+                continue
+            text = str(entry).strip()
+            if text:
+                entries.append(text)
+        if entries:
+            return "\n".join(f"- [ ] {entry}" for entry in entries)
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return _section(text, "Acceptance Criteria")
+
+
+def _body_after_frontmatter(text: str) -> str:
+    """Return the markdown body of a single-entry file (without frontmatter).
+
+    One file per task is the ITSF export contract, so dropping only the first
+    frontmatter block is enough; a multi-entry file keeps the remaining blocks
+    in the body on purpose — they are a source format, not a task description.
+    """
+
+    if not text.startswith("---"):
+        return text.strip()
+    parts = text.split("---", 2)
+    if len(parts) < 3:
+        return text.strip()
+    return parts[2].strip()
+
+
+#: SQL columns are sized: ``WorkItem.title`` is varchar(512).
+MAX_TITLE_LENGTH = 512
+
+
+def _title(value: str) -> str:
+    return value[:MAX_TITLE_LENGTH]
+
+
 def _status_from_path(path: Path) -> WorkStatus:
     for part in reversed(path.parts):
         status = STATUS_BY_DIR.get(part.lower())
@@ -374,28 +440,52 @@ def parse_ai_task_file(path: Path) -> ParsedTask | None:
 
 
 def parse_frontmatter_file(path: Path) -> list[ParsedTask]:
-    """Parse frontmatter-based backlog files (possibly multi-entry)."""
+    """Parse frontmatter-based backlog files (possibly multi-entry).
+
+    Extra keys are preserved instead of dropped:
+
+    * ``type`` — ``task``/``subtask``/``epic``/``feature``/``requirement``;
+    * ``parent`` — external id of the parent node (WBS container or BR);
+    * ``relates_to`` — external ids of related nodes (a task → its FR/NFR);
+    * ``meta`` — arbitrary JSON merged into ``WorkItem.meta`` (story points,
+      requirement refs, run id, …);
+    * ``acceptance_criteria`` — a string or a list of checklist entries.
+    """
 
     text = path.read_text(encoding="utf-8", errors="replace")
+    body = _body_after_frontmatter(text)
     tasks: list[ParsedTask] = []
     for block in parse_frontmatter_blocks(text):
         if "id" not in block:
             continue
         external_id = str(block["id"])
+        raw_meta = block.get("meta")
+        meta: dict[str, Any] = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+        meta["format"] = "frontmatter"
+        meta["phase"] = block.get("phase")
+        raw_tags = block.get("tags") or []
+        tags = (
+            [str(tag) for tag in raw_tags]
+            if isinstance(raw_tags, list)
+            else _split_depends(raw_tags)
+        )
         tasks.append(
             ParsedTask(
                 external_id=external_id,
-                title=str(block.get("title") or external_id),
+                title=_title(str(block.get("title") or external_id)),
                 source_path=path,
                 status=_status_from(block.get("status"), _status_from_path(path)),
                 priority=_priority_from(block.get("priority")),
-                description=text.strip()[:20000],
+                description=body[:20000] or None,
                 estimate_hours=_normalize_hours(block.get("effort"), block.get("unit")),
                 rice=_rice_from_mapping(block),
                 depends_on=_split_depends(block.get("depends_on")),
-                tags=[str(tag) for tag in (block.get("tags") or [])],
-                acceptance_criteria=_section(text, "Acceptance Criteria"),
-                meta={"format": "frontmatter", "phase": block.get("phase")},
+                parent_external_id=_optional_external_id(block.get("parent")),
+                relates_to=_split_depends(block.get("relates_to")),
+                tags=tags,
+                acceptance_criteria=_acceptance_criteria_from(block, text),
+                type=_type_from(block.get("type")),
+                meta=meta,
             )
         )
     return tasks
@@ -647,7 +737,7 @@ def _apply_fields(item: WorkItem, task: ParsedTask, root: Path, now: datetime) -
 
     changed = False
     values: dict[str, Any] = {
-        "title": task.title,
+        "title": _title(task.title),
         "description": task.description,
         "status": task.status,
         "priority": task.priority,
@@ -675,6 +765,139 @@ def _apply_fields(item: WorkItem, task: ParsedTask, root: Path, now: datetime) -
         item.meta = meta
         changed = True
     return changed
+
+
+def _link_parents(
+    parsed: list[ParsedTask],
+    items: dict[str, WorkItem],
+    report: ImportReport,
+) -> None:
+    """Attach items to their parent node; report orphans instead of guessing."""
+
+    for task in parsed:
+        item = items.get(task.external_id)
+        parent_id = task.parent_external_id
+        if item is None or parent_id is None:
+            continue
+        if parent_id == task.external_id:
+            report.errors.append(f"{task.external_id}: parent points to itself")
+            continue
+        parent = items.get(parent_id)
+        if parent is None:
+            report.errors.append(f"{task.external_id}: parent '{parent_id}' not found")
+            continue
+        item.parent_id = parent.id
+
+
+def _desired_edges(
+    parsed: list[ParsedTask],
+    items: dict[str, WorkItem],
+) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
+    """Return ``(blocked_by, relates)`` pairs as ``(from_id, to_id)``."""
+
+    blocked: set[tuple[str, str]] = set()
+    relates: set[tuple[str, str]] = set()
+    for task in parsed:
+        item = items.get(task.external_id)
+        if item is None:
+            continue
+        for dependency_id in task.depends_on:
+            blocker = items.get(dependency_id)
+            if blocker is None or blocker.id == item.id:
+                continue
+            blocked.add((blocker.id, item.id))
+        for related_id in task.relates_to:
+            target = items.get(related_id)
+            if target is None or target.id == item.id:
+                continue
+            relates.add((item.id, target.id))
+    return blocked, relates
+
+
+async def _sync_links(
+    session: AsyncSession,
+    parsed: list[ParsedTask],
+    items: dict[str, WorkItem],
+) -> None:
+    """Reconcile imported edges: add missing ones, drop the ones the plan dropped.
+
+    Deletion is scoped to pairs where **both** endpoints came from this import:
+    a manual link to an item outside the plan must survive a re-import.
+    """
+
+    imported_ids = {item.id for item in items.values()}
+    if not imported_ids:
+        return
+    blocked, relates = _desired_edges(parsed, items)
+    existing = list(
+        (await session.execute(select(Dependency).where(Dependency.to_id.in_(imported_ids))))
+        .scalars()
+        .all()
+    )
+    existing_blocked = {
+        (edge.from_id, edge.to_id) for edge in existing if edge.type is DependencyType.blocked_by
+    }
+    existing_relates = {
+        (edge.from_id, edge.to_id) for edge in existing if edge.type is DependencyType.relates
+    }
+
+    for edge in existing:
+        pair = (edge.from_id, edge.to_id)
+        if edge.from_id not in imported_ids:
+            continue
+        stale_blocked = edge.type is DependencyType.blocked_by and pair not in blocked
+        stale_relates = edge.type is DependencyType.relates and pair not in relates
+        if stale_blocked or stale_relates:
+            await session.delete(edge)
+
+    for from_id, to_id in sorted(blocked - existing_blocked):
+        session.add(Dependency(from_id=from_id, to_id=to_id, type=DependencyType.blocked_by))
+    for from_id, to_id in sorted(relates - existing_relates):
+        session.add(Dependency(from_id=from_id, to_id=to_id, type=DependencyType.relates))
+
+
+def _report_cycles(
+    parsed: list[ParsedTask],
+    items: dict[str, WorkItem],
+    report: ImportReport,
+) -> None:
+    """Report ``blocked_by`` cycles: a cyclic plan can never start."""
+
+    names = {item.id: external_id for external_id, item in items.items()}
+    edges: dict[str, set[str]] = {}
+    for task in parsed:
+        item = items.get(task.external_id)
+        if item is None:
+            continue
+        for dependency_id in task.depends_on:
+            blocker = items.get(dependency_id)
+            if blocker is None or blocker.id == item.id:
+                continue
+            edges.setdefault(blocker.id, set()).add(item.id)
+
+    state: dict[str, int] = {}
+    stack: list[str] = []
+    reported: set[frozenset[str]] = set()
+
+    def visit(node: str) -> None:
+        state[node] = 1
+        stack.append(node)
+        for target in sorted(edges.get(node, ())):
+            if state.get(target, 0) == 0:
+                visit(target)
+            elif state.get(target) == 1 and target in stack:
+                cycle = [*stack[stack.index(target) :], target]
+                key = frozenset(cycle)
+                if key not in reported:
+                    reported.add(key)
+                    path = " -> ".join(names.get(step, step) for step in cycle)
+                    report.errors.append(f"cycle: {path}")
+        stack.pop()
+        state[node] = 2
+
+    for node in sorted(edges):
+        if state.get(node, 0) == 0:
+            visit(node)
 
 
 async def import_backlog(
@@ -779,31 +1002,9 @@ async def import_backlog(
 
     if not dry_run:
         await session.flush()
-        for task in parsed:
-            item = item_by_external_id.get(task.external_id)
-            if item is None:
-                continue
-            for dependency_id in task.depends_on:
-                blocker = item_by_external_id.get(dependency_id)
-                if blocker is None or blocker.id == item.id:
-                    continue
-                existing_dependency = (
-                    await session.execute(
-                        select(Dependency).where(
-                            Dependency.from_id == blocker.id,
-                            Dependency.to_id == item.id,
-                            Dependency.type == DependencyType.blocked_by,
-                        )
-                    )
-                ).scalar_one_or_none()
-                if existing_dependency is None:
-                    session.add(
-                        Dependency(
-                            from_id=blocker.id,
-                            to_id=item.id,
-                            type=DependencyType.blocked_by,
-                        )
-                    )
+        _link_parents(parsed, item_by_external_id, report)
+        await _sync_links(session, parsed, item_by_external_id)
+        _report_cycles(parsed, item_by_external_id, report)
         await session.commit()
 
     return report

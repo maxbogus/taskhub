@@ -15,7 +15,9 @@ from taskhub.config import get_settings
 from taskhub.db import init_db, session_scope
 from taskhub.mcp_config import render_mcp_config, write_mcp_config
 from taskhub.models import ModelPrice
+from taskhub.repo.projects import get_project_by_slug
 from taskhub.repo.projects import list_projects as repo_list_projects
+from taskhub.services.backlog_importer import import_backlog as import_backlog_service
 from taskhub.services.backup import create_backup
 from taskhub.services.collect import import_all as import_all_service
 from taskhub.services.economics import cost_series as cost_series_service
@@ -197,6 +199,32 @@ async def _import_all(
             include_notes=include_notes,
         )
         payload = report.to_dict()
+        payload["dry_run"] = dry_run
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+async def _import_backlog(
+    project_slug: str,
+    path: str | None,
+    dry_run: bool,
+    skip_backup: bool,
+) -> None:
+    """Import one backlog file/directory for one project (deterministic runs)."""
+
+    async with session_scope() as session:
+        project = await get_project_by_slug(session, project_slug)
+        if project is None:
+            raise SystemExit(f"project '{project_slug}' not found")
+        source = Path(path).expanduser() if path else None
+        report = await import_backlog_service(
+            session,
+            project,
+            source_path=source,
+            dry_run=dry_run,
+            skip_backup=skip_backup,
+        )
+        payload = report.to_dict()
+        payload["project"] = project.slug
         payload["dry_run"] = dry_run
         print(json.dumps(payload, ensure_ascii=False, indent=2))
 
@@ -418,6 +446,13 @@ def main() -> None:
     import_all_parser.add_argument(
         "--notes", action="store_true", help="also import ledgers and notes"
     )
+    import_backlog_parser = subparsers.add_parser(
+        "import-backlog", help="import one backlog file or directory for one project"
+    )
+    import_backlog_parser.add_argument("--project", required=True)
+    import_backlog_parser.add_argument("--path", default=None)
+    import_backlog_parser.add_argument("--dry-run", action="store_true")
+    import_backlog_parser.add_argument("--no-backup", action="store_true")
     notes_parser = subparsers.add_parser(
         "import-notes", help="import ledgers and notes for all projects"
     )
@@ -491,6 +526,8 @@ def main() -> None:
         asyncio.run(_archive_project(args.slug, args.force, args.restore))
     elif args.command == "import-all":
         asyncio.run(_import_all(args.dry_run, args.no_backup, args.project, args.notes))
+    elif args.command == "import-backlog":
+        asyncio.run(_import_backlog(args.project, args.path, args.dry_run, args.no_backup))
     elif args.command == "import-notes":
         asyncio.run(_import_notes(args.dry_run, args.no_backup, not args.no_memory))
     elif args.command == "portfolio":

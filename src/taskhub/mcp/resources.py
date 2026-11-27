@@ -5,7 +5,7 @@ from __future__ import annotations
 from sqlalchemy import select
 
 from taskhub.db import session_scope
-from taskhub.models import Agent, DocType, WorkItem, WorkStatus
+from taskhub.models import Agent, DocType, WorkItem, WorkItemType, WorkStatus
 from taskhub.repo.claims import list_active_claims as repo_list_active_claims
 from taskhub.repo.documents import list_documents as repo_list_documents
 from taskhub.repo.notes import list_notes as repo_list_notes
@@ -99,7 +99,11 @@ async def project_backlog(slug: str) -> str:
             .all()
         )
         groups: dict[WorkStatus, list[WorkItem]] = {status: [] for status in WorkStatus}
+        requirements: list[WorkItem] = []
         for item in rows:
+            if item.type is WorkItemType.requirement:
+                requirements.append(item)
+                continue
             groups[item.status].append(item)
 
         lines = [f"# Backlog — {project.name}", ""]
@@ -117,6 +121,15 @@ async def project_backlog(slug: str) -> str:
             for item in items:
                 estimate = f" ({item.estimate_hours:.1f}h)" if item.estimate_hours else ""
                 lines.append(f"- `{item.id}` {item.title} — p{item.priority}{estimate}")
+            lines.append("")
+        if requirements:
+            lines.append("## requirements")
+            for item in sorted(
+                requirements,
+                key=lambda i: (str((i.meta or {}).get("requirement_kind", "")), i.title),
+            ):
+                kind = (item.meta or {}).get("requirement_kind") or "requirement"
+                lines.append(f"- `{item.id}` [{kind}] {item.title}")
             lines.append("")
         return "\n".join(lines)
 

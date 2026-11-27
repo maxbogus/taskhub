@@ -6,6 +6,27 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Requirements as graph nodes (M17):** `WorkItemType.requirement`, frontmatter
+  keys `type`/`parent`/`relates_to`/`meta`/`acceptance_criteria`, parent linking,
+  dependency/relation reconciliation on re-import, orphan-parent and
+  `blocked_by`-cycle reporting, and a derived requirement coverage metric in
+  `evaluate_project`.
+- `taskhub import-backlog --project <slug> --path <file|dir>` for deterministic
+  imports of one plan without scanning the whole project.
+- Alembic migration `c7d9e1f2a3b4`: `work_item.type` grows to varchar(11) for
+  the new enum value.
+
+### Changed
+
+- Requirements are excluded from `next_item`/`get_next_item`, `list_tasks`
+  (unless `include_requirements=True`), the backlog resource, project status,
+  metrics, EVM, economics, RICE, the forecast and portfolio counters; they are
+  not claimable and `change_status` rejects them.
+- Frontmatter import keeps `type`, `parent`, `relates_to` and nested `meta`
+  instead of dropping them, and `description` is the body after the frontmatter.
+
 ## [0.2.0] — 2026-11-25
 
 First version intended for `pip install`: milestones M12–M16 on top of the

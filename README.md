@@ -183,6 +183,46 @@ Roadmap/TODO/Backlog section. Items are upserted by `(project, external_ref)`, s
 re-runs update instead of duplicating. MCP exposes the same flow via
 `register_projects` and `import_all_backlogs`.
 
+## Requirements as graph nodes (M17)
+
+A plan exported by `idea-to-spec-framework` lands in `docs/backlog/itsf-<run>/`
+as one markdown file per node. The frontmatter carries the graph:
+
+```yaml
+id: itsf:auto-001:FR-1
+title: "FR-1: Редактирование текста"
+type: requirement          # task | subtask | epic | feature | requirement
+parent: itsf:auto-001:BR-1 # BR → FR/NFR, WBS → task
+depends_on: [itsf:auto-001:T-0]
+relates_to: [itsf:auto-001:FR-1]
+meta:
+  requirement_kind: FR
+  requirement_status: draft
+  requirement_refs: [FR-1]
+  story_points: 5
+```
+
+`type: requirement` is a **reference node**, not executable work:
+
+- `get_next_item` returns only `task`/`subtask` — requirements and epics never
+  become "the next action";
+- requirements are hidden from `list_tasks`, the backlog resource, project
+  status, EVM, RICE, the forecast, economics and the portfolio counters;
+- they cannot be claimed (`claim_task`) or moved with `change_status`; the
+  upstream artifact is the place to edit them;
+- `evaluate_project` returns a `requirements` block with `by_kind`,
+  `by_status` and `coverage` (`covered`, `covered_open`, `covered_done`,
+  `uncovered`) derived from `relates` edges.
+
+Re-importing a plan reconciles the graph: missing `blocked_by`/`relates` edges
+are added, edges the plan dropped are removed (only between nodes of the same
+import), orphan parents and dependency cycles are reported in the import
+report instead of silently dropped.
+
+```bash
+uv run taskhub import-backlog --project my-project --path docs/backlog/itsf-auto-001
+```
+
 ## Project registry (M16)
 
 `Project.slug` is immutable; `Project.root_path` is the location. Discovery
@@ -603,5 +643,7 @@ docker-up/down.
 All planned milestones M1–M16 are complete. M16 added the project registry
 sync (`sync-projects`, `audit-projects`, `move-project`, `archive-project`,
 `discovery.exclude`) and the 2026-11 registry migration
-(`docs/PROJECT_SYNC.md`). Suggested follow-ups: note filtering in the dashboard
-and partitioned metrics for PostgreSQL.
+(`docs/PROJECT_SYNC.md`). M17 adds requirements as graph nodes
+(`WorkItemType.requirement`, graph reconciliation on import, requirement
+coverage) and `import-backlog`. Suggested follow-ups: note filtering in the
+dashboard and partitioned metrics for PostgreSQL.

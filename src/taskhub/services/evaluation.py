@@ -8,7 +8,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from taskhub.models import Project, WorkItem, WorkStatus
+from taskhub.models import Dependency, DependencyType, Project, WorkItem, WorkItemType, WorkStatus
 from taskhub.services.economics import money_progress
 from taskhub.services.evm import EVMCalculator
 from taskhub.services.forecast import simulate_duration, summarize_forecast
@@ -49,6 +49,70 @@ def _rice_entry(item: WorkItem) -> dict[str, Any] | None:
     }
 
 
+async def _requirement_report(
+    session: AsyncSession, requirement_items: list[WorkItem]
+) -> dict[str, Any]:
+    """Summarise reference nodes: kind/status counters and derived coverage.
+
+    Coverage is computed from ``relates`` edges (a task points at the
+    requirement it implements), not stored twice: the graph is the source of
+    truth, so a re-import cannot leave a stale ``covered`` flag behind.
+    """
+
+    by_kind: dict[str, int] = {}
+    by_status: dict[str, int] = {}
+    for item in requirement_items:
+        meta = item.meta or {}
+        kind = str(meta.get("requirement_kind") or "requirement")
+        status = str(meta.get("requirement_status") or "unknown")
+        by_kind[kind] = by_kind.get(kind, 0) + 1
+        by_status[status] = by_status.get(status, 0) + 1
+
+    coverage = {
+        "covered": 0,
+        "covered_open": 0,
+        "covered_done": 0,
+        "uncovered": len(requirement_items),
+    }
+    if requirement_items:
+        rows = (
+            await session.execute(
+                select(Dependency.to_id, WorkItem.status)
+                .join(WorkItem, WorkItem.id == Dependency.from_id)
+                .where(
+                    Dependency.type == DependencyType.relates,
+                    Dependency.to_id.in_([item.id for item in requirement_items]),
+                )
+            )
+        ).all()
+        linked: dict[str, list[WorkStatus]] = {}
+        for to_id, status in rows:
+            linked.setdefault(to_id, []).append(status)
+        covered = covered_open = covered_done = 0
+        for item in requirement_items:
+            statuses = linked.get(item.id, [])
+            if not statuses:
+                continue
+            covered += 1
+            if all(status is WorkStatus.done for status in statuses):
+                covered_done += 1
+            else:
+                covered_open += 1
+        coverage = {
+            "covered": covered,
+            "covered_open": covered_open,
+            "covered_done": covered_done,
+            "uncovered": len(requirement_items) - covered,
+        }
+
+    return {
+        "total": len(requirement_items),
+        "by_kind": by_kind,
+        "by_status": by_status,
+        "coverage": coverage,
+    }
+
+
 def _calibrate_velocity(done: list[WorkItem], config: dict[str, Any], now: datetime) -> float:
     configured = config.get("velocity_hours_per_week")
     if configured:
@@ -72,16 +136,20 @@ async def evaluate_project(
 ) -> dict[str, Any]:
     """Evaluate a project on one snapshot: RICE, EVM, forecast and health."""
 
-    items = list(
+    all_items = list(
         (await session.execute(select(WorkItem).where(WorkItem.project_id == project.id)))
         .scalars()
         .all()
     )
+    # Requirements are reference nodes: they participate in traceability, not
+    # in EVM, RICE or the forecast.
+    work_items = [item for item in all_items if item.type is not WorkItemType.requirement]
+    requirement_items = [item for item in all_items if item.type is WorkItemType.requirement]
     metrics = await collect_project_metrics(session, project.id)
     now = _utcnow()
 
     ranked = sorted(
-        (entry for entry in (_rice_entry(item) for item in items) if entry is not None),
+        (entry for entry in (_rice_entry(item) for item in work_items) if entry is not None),
         key=lambda entry: entry["score"],
         reverse=True,
     )
@@ -89,10 +157,10 @@ async def evaluate_project(
         entry["id"] for entry in ranked if entry["recommendation"] in ("Do first", "Schedule")
     ][:5]
 
-    done = [item for item in items if item.status is WorkStatus.done]
+    done = [item for item in work_items if item.status is WorkStatus.done]
     open_items = [
         item
-        for item in items
+        for item in work_items
         if item.status not in (WorkStatus.done, WorkStatus.cancelled, WorkStatus.archived)
     ]
 
@@ -180,6 +248,8 @@ async def evaluate_project(
         "variance_ratio": metrics.variance_ratio,
     }
 
+    requirements = await _requirement_report(session, requirement_items)
+
     return {
         "project": project.slug,
         "generated_at": now.isoformat(),
@@ -188,6 +258,7 @@ async def evaluate_project(
             "completed": metrics.completed_items,
             "by_status": metrics.by_status,
         },
+        "requirements": requirements,
         "metrics": metrics.to_dict(),
         "prioritization": {"top": ranked[:10], "next_sprint": next_sprint},
         "progress": progress,

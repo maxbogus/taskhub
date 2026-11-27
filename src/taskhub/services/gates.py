@@ -17,6 +17,7 @@ from taskhub.models import (
     NoteKind,
     Project,
     WorkItem,
+    WorkItemType,
     WorkStatus,
 )
 from taskhub.repo.work_items import get_item
@@ -122,6 +123,7 @@ async def blocking_items(session: AsyncSession, item_id: str) -> list[str]:
             Dependency.to_id == item_id,
             Dependency.type.in_([DependencyType.blocks, DependencyType.blocked_by]),
             WorkItem.status != WorkStatus.done,
+            WorkItem.type != WorkItemType.requirement,
         )
     )
     return list((await session.execute(stmt)).scalars().all())
@@ -130,6 +132,10 @@ async def blocking_items(session: AsyncSession, item_id: str) -> list[str]:
 async def gate_errors(session: AsyncSession, item: WorkItem, target: WorkStatus) -> list[str]:
     """Return human-readable gate failures for a target status."""
 
+    if item.type is WorkItemType.requirement:
+        # Requirements are reference data: no estimate, RICE or acceptance
+        # criteria are required to keep them in the graph.
+        return []
     errors: list[str] = []
     if target in (
         WorkStatus.ready,
@@ -178,6 +184,10 @@ async def change_status(
     item = await get_item(session, item_id)
     if item is None:
         raise FlowError(f"work item '{item_id}' not found")
+    if item.type is WorkItemType.requirement:
+        raise FlowError(
+            f"requirement '{item_id}' is a reference node; edit the requirement artifact instead"
+        )
     try:
         target = WorkStatus(target_status)
     except ValueError as exc:

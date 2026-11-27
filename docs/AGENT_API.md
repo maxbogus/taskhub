@@ -51,6 +51,19 @@ registered root, so an agent does not need to know slugs at all.
 | `task://{id}` | one task as a document |
 | `task://{id}/context` | task with relations and recent notes |
 
+## Requirements are reference nodes
+
+`WorkItemType.requirement` (imported from an ITSF plan as `type: requirement`)
+is a graph node, not work:
+
+- it never appears in `get_next_item`, `list_tasks` (unless
+  `include_requirements=true`), the backlog resource, project status, EVM,
+  RICE, the forecast or portfolio counters;
+- it cannot be claimed and `change_status` rejects it — edit the upstream
+  artifact instead;
+- `evaluate_project(...).requirements.coverage` reports how many requirements
+  are linked (`relates`) to open vs done work.
+
 ## Rules an agent must keep
 
 1. **One or two tasks at a time.** Finish or hand off before taking more.

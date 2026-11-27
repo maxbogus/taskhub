@@ -371,16 +371,30 @@ async def list_projects() -> list[dict[str, Any]]:
             rows = (
                 await session.execute(
                     select(WorkItem.status, func.count())
-                    .where(WorkItem.project_id == project.id)
+                    .where(
+                        WorkItem.project_id == project.id,
+                        WorkItem.type != WorkItemType.requirement,
+                    )
                     .group_by(WorkItem.status)
                 )
             ).all()
+            requirements = (
+                await session.execute(
+                    select(func.count())
+                    .select_from(WorkItem)
+                    .where(
+                        WorkItem.project_id == project.id,
+                        WorkItem.type == WorkItemType.requirement,
+                    )
+                )
+            ).scalar_one()
             result.append(
                 {
                     "slug": project.slug,
                     "name": project.name,
                     "root_path": project.root_path,
                     "by_status": {status.value: count for status, count in rows},
+                    "requirements": int(requirements),
                 }
             )
         return result
@@ -893,8 +907,13 @@ async def list_tasks(
     project_slug: str,
     status: str | None = None,
     limit: int = 100,
+    include_requirements: bool = False,
 ) -> list[dict[str, Any]]:
-    """List work items for a project, optionally filtered by status."""
+    """List work items for a project, optionally filtered by status.
+
+    Requirements are reference nodes, so they are hidden unless
+    ``include_requirements`` is set.
+    """
 
     status_enum: WorkStatus | None = None
     if status:
@@ -906,7 +925,13 @@ async def list_tasks(
         project = await get_project_by_slug(session, project_slug)
         if project is None:
             raise ValueError(f"project '{project_slug}' not found")
-        items = await repo_list_items(session, project.id, status=status_enum, limit=limit)
+        items = await repo_list_items(
+            session,
+            project.id,
+            status=status_enum,
+            limit=limit,
+            include_requirements=include_requirements,
+        )
         return [serialize_item(item) for item in items]
 
 

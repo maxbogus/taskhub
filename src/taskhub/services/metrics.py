@@ -9,7 +9,7 @@ from typing import Any
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from taskhub.models import Metric, WorkItem, WorkStatus
+from taskhub.models import Metric, WorkItem, WorkItemType, WorkStatus
 from taskhub.models import Session as WorkSession
 
 
@@ -54,11 +54,17 @@ def _median_hours(values: list[float]) -> float | None:
 async def collect_project_metrics(session: AsyncSession, project_id: str) -> ProjectMetrics:
     """Compute project metrics in a fixed number of queries."""
 
-    items = list(
-        (await session.execute(select(WorkItem).where(WorkItem.project_id == project_id)))
-        .scalars()
-        .all()
-    )
+    items = [
+        item
+        for item in (
+            (await session.execute(select(WorkItem).where(WorkItem.project_id == project_id)))
+            .scalars()
+            .all()
+        )
+        # Requirements are reference nodes: they carry no effort and must not
+        # inflate project metrics.
+        if item.type is not WorkItemType.requirement
+    ]
 
     by_status: dict[str, int] = {}
     for item in items:

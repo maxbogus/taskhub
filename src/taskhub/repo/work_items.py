@@ -67,8 +67,11 @@ async def list_items(
     *,
     status: WorkStatus | None = None,
     limit: int = 100,
+    include_requirements: bool = False,
 ) -> list[WorkItem]:
     stmt = select(WorkItem).where(WorkItem.project_id == project_id, WorkItem.archived_at.is_(None))
+    if not include_requirements:
+        stmt = stmt.where(WorkItem.type != WorkItemType.requirement)
     if status is not None:
         stmt = stmt.where(WorkItem.status == status)
     stmt = stmt.order_by(
@@ -97,6 +100,9 @@ async def next_item(
         WorkItem.project_id == project_id,
         WorkItem.archived_at.is_(None),
         WorkItem.status.in_([WorkStatus.ready, WorkStatus.backlog]),
+        # Only executable work: requirements are reference nodes, epics and
+        # features are containers. Offering them as "next" would stall an agent.
+        WorkItem.type.in_([WorkItemType.task, WorkItemType.subtask]),
     )
     if required_skill:
         stmt = stmt.where(WorkItem.required_skill == required_skill)
@@ -120,6 +126,7 @@ async def next_item(
         .where(
             Dependency.type.in_([DependencyType.blocks, DependencyType.blocked_by]),
             WorkItem.status != WorkStatus.done,
+            WorkItem.type != WorkItemType.requirement,
         )
     )
     blocked = set((await session.execute(blocked_stmt)).scalars().all())

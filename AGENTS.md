@@ -40,7 +40,7 @@ src/taskhub/
   services/portfolio.py  the `portfolio` pseudo-project (hidden, reserved slug)
   mcp/            server.py (FastMCP), tools.py, resources.py
   api/            main.py (FastAPI REST + dashboard), static/index.html
-  cli.py          `taskhub init-db|list-projects|mcp-config|import-templates|backup`
+  cli.py          `taskhub init-db|list-projects|mcp-config|import-templates|backup|import-backlog`
 tests/            pytest (async, in-memory/file SQLite)
 alembic/          async migrations
 ```

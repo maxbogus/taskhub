@@ -34,6 +34,7 @@ Tasks (`services/backlog_importer.py`):
 | Source | Pattern |
 |---|---|
 | Task folders | `ai/tasks/**`, `ai/backlog/**`, `docs/backlog/**`, `docs/tasks/**`, `backlog/**`, `tasks/**` |
+| ITSF plans | `docs/backlog/itsf-<run>/**/*.md` — frontmatter `id/title/type/parent/depends_on/relates_to/meta`, one node per file; `type: requirement` is imported as a reference node, not work |
 | Analysis / roadmaps | `ai/analysis/**/*.md` (roadmap, RICE, task matrix) |
 | Root backlogs | `BACKLOG.md`, `backlog.md`, `docs/TASKS.md`, `TASKS.md` |
 | Project README | `README.md` / `readme.md` **only when it has a Roadmap/TODO/Backlog/Plan section** |

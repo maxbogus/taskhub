@@ -19,7 +19,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from taskhub.models import Project, WorkItem, WorkStatus
+from taskhub.models import Project, WorkItem, WorkItemType, WorkStatus
 
 #: The slug of the pseudo-project.
 PORTFOLIO_SLUG = "portfolio"
@@ -91,20 +91,35 @@ async def portfolio_summary(session: AsyncSession) -> dict[str, Any]:
 
     by_status: dict[str, int] = {}
     items = 0
+    requirements = 0
     if project_ids:
         rows = (
             await session.execute(
                 select(WorkItem.status, func.count(WorkItem.id))
-                .where(WorkItem.project_id.in_(project_ids))
+                .where(
+                    WorkItem.project_id.in_(project_ids),
+                    WorkItem.type != WorkItemType.requirement,
+                )
                 .group_by(WorkItem.status)
             )
         ).all()
         by_status = {status.value: int(count) for status, count in rows}
         items = sum(by_status.values())
+        requirements = int(
+            (
+                await session.execute(
+                    select(func.count(WorkItem.id)).where(
+                        WorkItem.project_id.in_(project_ids),
+                        WorkItem.type == WorkItemType.requirement,
+                    )
+                )
+            ).scalar_one()
+        )
 
     return {
         "projects": len(projects),
         "items": items,
+        "requirements": requirements,
         "by_status": by_status,
         "done": by_status.get(WorkStatus.done.value, 0),
         "open": sum(

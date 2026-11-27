@@ -45,6 +45,10 @@ class WorkItemType(enum.StrEnum):
     feature = "feature"
     task = "task"
     subtask = "subtask"
+    #: A requirement (BR/FR/NFR/UC) is a graph node, not executable work:
+    #: it owns edges and carries acceptance criteria, but never appears in
+    #: queues, metrics or claims.
+    requirement = "requirement"
 
 
 class WorkStatus(enum.StrEnum):

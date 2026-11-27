@@ -31,7 +31,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from taskhub.config import get_settings
-from taskhub.models import Agent, Metric, ModelPrice, Project, WorkItem, WorkStatus
+from taskhub.models import Agent, Metric, ModelPrice, Project, WorkItem, WorkItemType, WorkStatus
 from taskhub.models import Session as WorkSession
 from taskhub.prices import PriceSpec
 from taskhub.repo.projects import get_project_by_slug
@@ -415,11 +415,15 @@ async def economics_summary(
     done_estimate_hours = 0.0
     open_estimate_hours = 0.0
     if project is not None:
-        items = list(
-            (await session.execute(select(WorkItem).where(WorkItem.project_id == project.id)))
-            .scalars()
-            .all()
-        )
+        items = [
+            item
+            for item in (
+                (await session.execute(select(WorkItem).where(WorkItem.project_id == project.id)))
+                .scalars()
+                .all()
+            )
+            if item.type is not WorkItemType.requirement
+        ]
         estimate_hours = sum(float(item.estimate_hours or 0.0) for item in items)
         completed_items = sum(1 for item in items if item.status is WorkStatus.done)
         done_estimate_hours = sum(

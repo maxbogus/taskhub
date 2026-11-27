@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from taskhub.models import Agent, Claim, WorkItem
+from taskhub.models import Agent, Claim, WorkItem, WorkItemType
 from taskhub.repo.agents import get_agent_by_name, get_or_create_agent
 from taskhub.repo.claims import (
     claim_item,
@@ -43,6 +43,8 @@ async def acquire_claim(
     item = await get_item(session, item_id)
     if item is None:
         raise ClaimError(f"work item '{item_id}' not found")
+    if item.type is WorkItemType.requirement:
+        raise ClaimError(f"requirement '{item_id}' is a reference node and is not claimable")
     agent = await get_or_create_agent(session, name=agent_name)
     active = await get_active_claim(session, item_id)
     if active is not None:
