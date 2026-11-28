@@ -126,7 +126,10 @@ async def next_item(
         .join(WorkItem, WorkItem.id == Dependency.from_id)
         .where(
             Dependency.type.in_([DependencyType.blocks, DependencyType.blocked_by]),
-            WorkItem.status != WorkStatus.done,
+            # Finished work never holds the queue: done is closed, archived and
+            # cancelled are out of the field of view (M29). Mirrors the gate in
+            # services/gates.py — two copies of this rule drift apart otherwise.
+            WorkItem.status.not_in([WorkStatus.done, WorkStatus.archived, WorkStatus.cancelled]),
             WorkItem.type != WorkItemType.requirement,
         )
     )

@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from taskhub.models import Note, WorkStatus
 from taskhub.repo.projects import create_project
-from taskhub.repo.work_items import add_dependency, create_item
+from taskhub.repo.work_items import add_dependency, create_item, next_item
 from taskhub.services.gates import FlowError, change_status, workflow_info
 
 RICE = {"rice": {"R": 10, "I": 2, "C": 0.8, "E": 4}}
@@ -217,3 +217,64 @@ async def test_project_flow_override(session: AsyncSession) -> None:
     info = await workflow_info(session, item.id, "agent")
 
     assert info["allowed"] == ["in_progress"]
+
+
+async def test_next_item_ignores_archived_and_cancelled_blockers(
+    session: AsyncSession,
+) -> None:
+    """Закрытая работа не держит очередь: archived/cancelled — вне поля зрения (M29).
+
+    Без этого архивация выполненной предпосылки прятала все зависимые задачи от
+    `get_next_item` (jobpilot: очередь отдавала JP-P4 вместо P0).
+    """
+
+    project = await _project(session)
+    archived = await create_item(
+        session,
+        project_id=project.id,
+        title="Archived blocker",
+        status=WorkStatus.archived,
+        acceptance_criteria="- [x] done",
+    )
+    cancelled = await create_item(
+        session,
+        project_id=project.id,
+        title="Cancelled blocker",
+        status=WorkStatus.cancelled,
+    )
+    waiting = await create_item(
+        session,
+        project_id=project.id,
+        title="Waiting",
+        estimate_hours=4.0,
+        meta=RICE,
+    )
+    await add_dependency(session, from_id=archived.id, to_id=waiting.id)
+    await add_dependency(session, from_id=cancelled.id, to_id=waiting.id)
+    await session.commit()
+
+    picked = await next_item(session, project.id)
+
+    assert picked is not None
+    assert picked.id == waiting.id
+
+
+async def test_next_item_skips_a_live_blocker(session: AsyncSession) -> None:
+    """Живая (незакрытая) предпосылка по-прежнему держит зависимую задачу."""
+
+    project = await _project(session)
+    waiting = await create_item(
+        session,
+        project_id=project.id,
+        title="Waiting",
+        estimate_hours=4.0,
+        meta=RICE,
+    )
+    blocker = await create_item(session, project_id=project.id, title="Blocker")
+    await add_dependency(session, from_id=blocker.id, to_id=waiting.id)
+    await session.commit()
+
+    picked = await next_item(session, project.id)
+
+    assert picked is not None
+    assert picked.id == blocker.id
