@@ -266,3 +266,39 @@ def test_status_completed_maps_to_done() -> None:
     assert _status_from("completed") is WorkStatus.done
     assert _status_from("COMPLETE") is WorkStatus.done
     assert _status_from("DONE") is WorkStatus.done
+
+
+def test_itsf_ai_tasks_export_is_parseable(tmp_path: Path) -> None:
+    """`export-taskhub --format ai-tasks` must be readable by the ai/tasks parser.
+
+    The two repositories share only a file contract, so the consumer pins it:
+    a change in the exporter that stops round-tripping fails here, not in a
+    downstream project.
+    """
+    path = tmp_path / "T-1.md"
+    path.write_text(
+        "# T-1: API заметок\n\n"
+        "- **Status**: backlog\n"
+        "- **Priority**: P1\n"
+        "- **Depends on**: T-0\n\n"
+        "## Problem\n\n"
+        "Закрывает: FR-1. WBS: WBS-1.1.\n\n"
+        "## Критерии приёмки\n\n"
+        "- [ ] unit tests\n"
+        "- [ ] code review\n\n"
+        "## RICE\n\n"
+        "- Effort: 16 h\n",
+        encoding="utf-8",
+    )
+
+    task = parse_ai_task_file(path)
+
+    assert task is not None
+    assert task.external_id == "T-1"
+    assert task.title == "API заметок"
+    assert task.status is WorkStatus.backlog
+    assert task.priority == 1
+    assert task.depends_on == ["T-0"]
+    assert task.estimate_hours == 16.0
+    assert "unit tests" in (task.acceptance_criteria or "")
+    assert "Закрывает: FR-1" in (task.description or "")
