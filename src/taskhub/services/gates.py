@@ -122,7 +122,11 @@ async def blocking_items(session: AsyncSession, item_id: str) -> list[str]:
         .where(
             Dependency.to_id == item_id,
             Dependency.type.in_([DependencyType.blocks, DependencyType.blocked_by]),
-            WorkItem.status != WorkStatus.done,
+            # Finished work never blocks: done is closed, while archived and
+            # cancelled are out of the field of view (M29). Without this, the
+            # required archive of a finished prerequisite would freeze every
+            # dependent task.
+            WorkItem.status.not_in([WorkStatus.done, WorkStatus.archived, WorkStatus.cancelled]),
             WorkItem.type != WorkItemType.requirement,
         )
     )

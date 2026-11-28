@@ -66,6 +66,63 @@ async def test_ready_is_blocked_by_unfinished_dependency(
         await change_status(session, blocked.id, "ready", role="agent")
 
 
+async def test_archived_dependency_does_not_block(session: AsyncSession) -> None:
+    """Archiving finished work (M29) must not turn it into a blocker."""
+
+    project = await _project(session)
+    blocker = await create_item(
+        session,
+        project_id=project.id,
+        title="Finished blocker",
+        status=WorkStatus.done,
+        acceptance_criteria="- [x] done",
+    )
+    blocked = await create_item(
+        session,
+        project_id=project.id,
+        title="Blocked",
+        estimate_hours=4.0,
+        meta=RICE,
+    )
+    await add_dependency(session, from_id=blocker.id, to_id=blocked.id)
+    await session.commit()
+
+    await change_status(session, blocker.id, "archived", role="human", actor="human-1")
+    await session.commit()
+
+    result = await change_status(session, blocked.id, "ready", role="agent")
+    await session.commit()
+
+    assert result.to_status == "ready"
+    assert blocked.status is WorkStatus.ready
+
+
+async def test_cancelled_dependency_does_not_block(session: AsyncSession) -> None:
+    """A cancelled (superseded) item is out of the field of view as well."""
+
+    project = await _project(session)
+    blocker = await create_item(
+        session,
+        project_id=project.id,
+        title="Superseded blocker",
+        status=WorkStatus.cancelled,
+    )
+    blocked = await create_item(
+        session,
+        project_id=project.id,
+        title="Blocked",
+        estimate_hours=4.0,
+        meta=RICE,
+    )
+    await add_dependency(session, from_id=blocker.id, to_id=blocked.id)
+    await session.commit()
+
+    result = await change_status(session, blocked.id, "ready", role="agent")
+    await session.commit()
+
+    assert result.to_status == "ready"
+
+
 async def test_agent_cannot_complete_review(session: AsyncSession) -> None:
     project = await _project(session)
     item = await create_item(
