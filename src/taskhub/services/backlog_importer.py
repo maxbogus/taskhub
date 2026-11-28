@@ -88,6 +88,10 @@ class ParsedTask:
     estimate_hours: float | None = None
     rice: dict[str, float] | None = None
     depends_on: list[str] = field(default_factory=list)
+    #: Cross-run prerequisites: full ids (``itsf:<run>:<id>``) of nodes that
+    #: already live in another run of the same project. They are resolved
+    #: against ``meta.external_id`` instead of the current import batch.
+    prerequisites: list[str] = field(default_factory=list)
     #: External id of the parent node (WBS container or BR for a requirement).
     parent_external_id: str | None = None
     #: External ids this item relates to (e.g. a task → its FR/NFR nodes).
@@ -108,6 +112,10 @@ class ImportReport:
     #: Files skipped because their run is declared replaced by this import.
     skipped_superseded: int = 0
     errors: list[str] = field(default_factory=list)
+    #: Non-fatal findings: a prerequisite that could not be resolved, a file
+    #: skipped for a reason worth surfacing. Errors stop nothing; warnings are
+    #: what a human must read before trusting the graph.
+    warnings: list[str] = field(default_factory=list)
     items: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -118,6 +126,7 @@ class ImportReport:
             "superseded": self.superseded,
             "skipped_superseded": self.skipped_superseded,
             "errors": self.errors,
+            "warnings": self.warnings,
             "items": self.items,
         }
 
@@ -488,6 +497,7 @@ def parse_frontmatter_file(path: Path) -> list[ParsedTask]:
                 estimate_hours=_normalize_hours(block.get("effort"), block.get("unit")),
                 rice=_rice_from_mapping(block),
                 depends_on=_split_depends(block.get("depends_on")),
+                prerequisites=_split_depends(meta.get("prerequisites")),
                 parent_external_id=_optional_external_id(block.get("parent")),
                 relates_to=_split_depends(block.get("relates_to")),
                 tags=tags,
@@ -830,14 +840,67 @@ def _link_parents(
         item.parent_id = parent.id
 
 
+def _is_preferred(candidate: WorkItem, current: WorkItem) -> bool:
+    """Pick the copy the index keeps when two nodes share ``meta.external_id``.
+
+    Rule (M29): newest ``created_at`` wins, an exact tie breaks on the smallest
+    ``external_ref`` — so the same input always resolves to the same row.
+    """
+
+    left = candidate.created_at or datetime.min
+    right = current.created_at or datetime.min
+    if left != right:
+        return left > right
+    return (candidate.external_ref or "") < (current.external_ref or "")
+
+
+def _external_index(
+    existing: list[WorkItem],
+    imported: dict[str, WorkItem],
+) -> dict[str, WorkItem]:
+    """Index nodes of other runs by ``meta.external_id``.
+
+    Used to resolve cross-run ``prerequisites``: an incremental plan depends on
+    work that already lives in a previous run, so those edges cannot be looked
+    up in the current import batch. Archived nodes are skipped (an archive is
+    invisible by policy) and nodes of this batch are excluded — a re-import must
+    link to the copy it just wrote, not to a stale one.
+    """
+
+    known = {item.id for item in imported.values()}
+    index: dict[str, WorkItem] = {}
+    for item in existing:
+        if item.id in known or item.archived_at is not None:
+            continue
+        if item.status is WorkStatus.archived:
+            continue
+        meta = item.meta if isinstance(item.meta, dict) else {}
+        external_id = str(meta.get("external_id") or "").strip()
+        if not external_id:
+            continue
+        current = index.get(external_id)
+        if current is None or _is_preferred(item, current):
+            index[external_id] = item
+    return index
+
+
 def _desired_edges(
     parsed: list[ParsedTask],
     items: dict[str, WorkItem],
-) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
-    """Return ``(blocked_by, relates)`` pairs as ``(from_id, to_id)``."""
+    external: dict[str, WorkItem],
+) -> tuple[set[tuple[str, str]], set[tuple[str, str]], list[str]]:
+    """Return ``(blocked_by, relates, unresolved_prerequisites)``.
+
+    ``depends_on`` resolves inside the imported batch only: the plan must stay
+    self-contained (``check-run`` enforces it). ``prerequisites`` point at nodes
+    of other runs and resolve through ``external``; a prerequisite that resolves
+    nowhere is reported instead of being dropped, because a silently missing
+    edge makes an incremental plan look self-contained when it is not.
+    """
 
     blocked: set[tuple[str, str]] = set()
     relates: set[tuple[str, str]] = set()
+    unresolved: list[str] = []
     for task in parsed:
         item = items.get(task.external_id)
         if item is None:
@@ -847,18 +910,31 @@ def _desired_edges(
             if blocker is None or blocker.id == item.id:
                 continue
             blocked.add((blocker.id, item.id))
+        for prerequisite_id in task.prerequisites:
+            prerequisite = items.get(prerequisite_id) or external.get(prerequisite_id)
+            if prerequisite is None:
+                unresolved.append(
+                    f"{task.external_id}: предпосылка '{prerequisite_id}' не найдена "
+                    "в проекте (архивная или удалённая?)"
+                )
+                continue
+            if prerequisite.id == item.id:
+                continue
+            blocked.add((prerequisite.id, item.id))
         for related_id in task.relates_to:
             target = items.get(related_id)
             if target is None or target.id == item.id:
                 continue
             relates.add((item.id, target.id))
-    return blocked, relates
+    return blocked, relates, unresolved
 
 
 async def _sync_links(
     session: AsyncSession,
     parsed: list[ParsedTask],
     items: dict[str, WorkItem],
+    external: dict[str, WorkItem],
+    report: ImportReport,
 ) -> None:
     """Reconcile imported edges: add missing ones, drop the ones the plan dropped.
 
@@ -867,12 +943,16 @@ async def _sync_links(
     column existed) are left alone: the file does not own them, and deleting an
     unprovable row is worse than keeping one stale edge. Deletion is
     additionally scoped to pairs where **both** endpoints came from this import.
+
+    Cross-run prerequisites resolve through ``external``; the ones that resolve
+    nowhere are reported as warnings rather than dropped.
     """
 
     imported_ids = {item.id for item in items.values()}
     if not imported_ids:
         return
-    blocked, relates = _desired_edges(parsed, items)
+    blocked, relates, unresolved = _desired_edges(parsed, items, external)
+    report.warnings.extend(unresolved)
     existing = list(
         (await session.execute(select(Dependency).where(Dependency.to_id.in_(imported_ids))))
         .scalars()
@@ -1072,7 +1152,13 @@ async def import_backlog(
     if not dry_run:
         await session.flush()
         _link_parents(parsed, item_by_external_id, report)
-        await _sync_links(session, parsed, item_by_external_id)
+        await _sync_links(
+            session,
+            parsed,
+            item_by_external_id,
+            _external_index(existing, item_by_external_id),
+            report,
+        )
         _report_cycles(parsed, item_by_external_id, report)
         await session.commit()
         await _archive_superseded(session, project.id, declared, report)

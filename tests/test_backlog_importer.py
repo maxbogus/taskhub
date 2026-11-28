@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
 
 from sqlalchemy import select
@@ -302,3 +303,132 @@ def test_itsf_ai_tasks_export_is_parseable(tmp_path: Path) -> None:
     assert task.estimate_hours == 16.0
     assert "unit tests" in (task.acceptance_criteria or "")
     assert "Закрывает: FR-1" in (task.description or "")
+
+
+RUN_001_TASK = """---
+id: "itsf:auto-001:T-6"
+title: "T-6: Валидаторы и autonomy gate"
+type: task
+status: done
+meta:
+  run_id: "auto-001"
+---
+"""
+
+RUN_002_TASK = """---
+id: "itsf:auto-002:T-16"
+title: "T-16: Ответы в сетке"
+type: task
+status: backlog
+meta:
+  run_id: "auto-002"
+  prerequisites: ["itsf:auto-001:T-6"]
+---
+"""
+
+RUN_002_TASK_ORPHAN = """---
+id: "itsf:auto-002:T-17"
+title: "T-17: LLM-экстрактор"
+type: task
+status: backlog
+meta:
+  run_id: "auto-002"
+  prerequisites: ["itsf:auto-001:T-99"]
+---
+"""
+
+
+def _seed_incremental(tmp_path: Path, second: str = RUN_002_TASK) -> None:
+    _write(tmp_path / "docs" / "backlog" / "itsf-auto-001" / "T-6.md", RUN_001_TASK)
+    _write(tmp_path / "docs" / "backlog" / "itsf-auto-002" / "T-16.md", second)
+
+
+async def test_import_links_cross_run_prerequisite(session: AsyncSession, tmp_path: Path) -> None:
+    """Предпосылка из другого прогона становится ребром вместо тишины.
+
+    Инкрементальный план опирается на уже принятый прогон: задача T-16 из
+    run-002 должна получить `blocked_by` на T-6 из run-001, иначе граф врёт —
+    работа выглядит самодостаточной, хотя ждёт чужой результат.
+    """
+
+    _seed_incremental(tmp_path)
+    project = await create_project(session, slug="demo", name="Demo", root_path=str(tmp_path))
+    await session.commit()
+
+    report = await import_backlog(session, project, skip_backup=True)
+
+    items = list(
+        (await session.execute(select(WorkItem).where(WorkItem.project_id == project.id)))
+        .scalars()
+        .all()
+    )
+    by_external = {item.meta["external_id"]: item for item in items}
+    edges = list((await session.execute(select(Dependency))).scalars().all())
+
+    assert report.warnings == []
+    assert len(edges) == 1
+    assert edges[0].from_id == by_external["itsf:auto-001:T-6"].id
+    assert edges[0].to_id == by_external["itsf:auto-002:T-16"].id
+    assert edges[0].source == "itsf-import"
+
+
+async def test_import_warns_on_unresolved_prerequisite(
+    session: AsyncSession, tmp_path: Path
+) -> None:
+    """Нерезолвленная предпосылка — предупреждение вместо молчаливого пропуска."""
+
+    _seed_incremental(tmp_path, RUN_002_TASK_ORPHAN)
+    project = await create_project(session, slug="demo", name="Demo", root_path=str(tmp_path))
+    await session.commit()
+
+    report = await import_backlog(session, project, skip_backup=True)
+
+    edges = list((await session.execute(select(Dependency))).scalars().all())
+    assert edges == []
+    assert any("itsf:auto-001:T-99" in warning for warning in report.warnings)
+
+
+async def test_import_reports_archived_prerequisite(session: AsyncSession, tmp_path: Path) -> None:
+    """Архивная предпосылка невидима, поэтому обязателен warning: связывать наугад нельзя.
+
+    Файл run-001 убираем из каталога: иначе импорт «оживит» узел по M29 (файл —
+    источник правды, задача вернулась в работу), и проверять будет нечего.
+    """
+
+    _seed_incremental(tmp_path)
+    project = await create_project(session, slug="demo", name="Demo", root_path=str(tmp_path))
+    await session.commit()
+    await import_backlog(session, project, skip_backup=True)
+
+    items = list(
+        (await session.execute(select(WorkItem).where(WorkItem.project_id == project.id)))
+        .scalars()
+        .all()
+    )
+    blocker = next(item for item in items if item.meta["external_id"] == "itsf:auto-001:T-6")
+    blocker.status = WorkStatus.archived
+    blocker.archived_at = datetime.now(UTC).replace(tzinfo=None)
+    (tmp_path / "docs" / "backlog" / "itsf-auto-001" / "T-6.md").unlink()
+    await session.commit()
+
+    report = await import_backlog(session, project, skip_backup=True)
+
+    assert any("itsf:auto-001:T-6" in warning for warning in report.warnings)
+    edges = list((await session.execute(select(Dependency))).scalars().all())
+    assert all(edge.to_id != blocker.id for edge in edges)
+
+
+async def test_import_does_not_duplicate_prerequisite_edge(
+    session: AsyncSession, tmp_path: Path
+) -> None:
+    """Повторный импорт не плодит рёбра: иначе граф растёт при каждом прогоне."""
+
+    _seed_incremental(tmp_path)
+    project = await create_project(session, slug="demo", name="Demo", root_path=str(tmp_path))
+    await session.commit()
+
+    await import_backlog(session, project, skip_backup=True)
+    await import_backlog(session, project, skip_backup=True)
+
+    edges = list((await session.execute(select(Dependency))).scalars().all())
+    assert len(edges) == 1
