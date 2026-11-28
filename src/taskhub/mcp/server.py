@@ -12,6 +12,7 @@ mcp = FastMCP("taskhub", host=_settings.host, port=_settings.port)
 
 mcp.tool()(tools.create_task)
 mcp.tool()(tools.update_task)
+mcp.tool()(tools.link_tasks)
 mcp.tool()(tools.change_status)
 mcp.tool()(tools.get_workflow)
 mcp.tool()(tools.get_context)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,8 @@ from taskhub.models import (
     Agent,
     AgentRole,
     Claim,
+    Dependency,
+    DependencyType,
     DocType,
     Document,
     ModelPrice,
@@ -36,6 +39,7 @@ from taskhub.repo.projects import list_projects as repo_list_projects
 from taskhub.repo.templates import get_template as repo_get_template
 from taskhub.repo.templates import list_templates as repo_list_templates
 from taskhub.repo.work_items import (
+    add_dependency,
     create_item,
     get_item,
     next_item,
@@ -292,8 +296,14 @@ async def update_task(
     required_skill: str | None = None,
     acceptance_criteria: str | None = None,
     meta: dict[str, Any] | None = None,
+    order_index: float | None = None,
 ) -> dict[str, Any]:
-    """Update mutable fields; status changes must go through ``change_status``."""
+    """Update mutable fields; status changes must go through ``change_status``.
+
+    ``order_index`` moves an item inside its priority band: the queue sorts by
+    priority first, then ``order_index``, then ``created_at``. Imported items all
+    start at ``1000.0``, so without this a plan cannot choose its own order.
+    """
 
     async with session_scope() as session:
         item = await get_item(session, item_id)
@@ -317,8 +327,80 @@ async def update_task(
             merged = dict(item.meta or {})
             merged.update(meta)
             item.meta = merged
+        if order_index is not None:
+            if not math.isfinite(order_index):
+                raise ValueError("order_index must be a finite number")
+            item.order_index = order_index
         await session.commit()
         return serialize_item(item, compact=False)
+
+
+def _serialize_dependency(dependency: Dependency, *, created: bool) -> dict[str, Any]:
+    """Describe an edge; ``to_id`` is the blocked item, ``from_id`` the blocker."""
+
+    return {
+        "id": dependency.id,
+        "from_id": dependency.from_id,
+        "to_id": dependency.to_id,
+        "type": dependency.type.value,
+        "source": dependency.source,
+        "created": created,
+    }
+
+
+async def link_tasks(
+    from_id: str,
+    to_id: str,
+    type: str = "blocked_by",
+) -> dict[str, Any]:
+    """Create a manual dependency edge between two work items.
+
+    For ``blocked_by`` the meaning reads "``to_id`` is blocked by ``from_id``";
+    ``blocks`` says the same thing from the other side; ``relates`` only links.
+    The edge is marked ``manual``, so the backlog importer never reconciles it
+    away — this is the supported way to repair a plan's graph by hand.
+
+    Args:
+        from_id: Id of the blocker (or the source of a ``relates`` edge).
+        to_id: Id of the blocked item (or the target of a ``relates`` edge).
+        type: One of ``blocked_by``, ``blocks``, ``relates``.
+
+    Returns:
+        The edge with a ``created`` flag: repeating the same edge returns the
+        existing row instead of failing on the unique constraint.
+
+    Raises:
+        ValueError: If an item is missing, the type is unknown, or the edge
+            would point at itself.
+    """
+
+    async with session_scope() as session:
+        for item_id in (from_id, to_id):
+            if await get_item(session, item_id) is None:
+                raise ValueError(f"work item '{item_id}' not found")
+        try:
+            dependency_type = DependencyType(type)
+        except ValueError as exc:
+            allowed = ", ".join(kind.value for kind in DependencyType)
+            raise ValueError(f"unknown dependency type '{type}' (allowed: {allowed})") from exc
+        if from_id == to_id:
+            raise ValueError("an item cannot depend on itself")
+        existing = (
+            await session.execute(
+                select(Dependency).where(
+                    Dependency.from_id == from_id,
+                    Dependency.to_id == to_id,
+                    Dependency.type == dependency_type,
+                )
+            )
+        ).scalar_one_or_none()
+        if existing is not None:
+            return _serialize_dependency(existing, created=False)
+        dependency = await add_dependency(
+            session, from_id=from_id, to_id=to_id, type=dependency_type
+        )
+        await session.commit()
+        return _serialize_dependency(dependency, created=True)
 
 
 async def change_status(

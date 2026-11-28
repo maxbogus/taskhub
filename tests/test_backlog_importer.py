@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from taskhub.models import Dependency, WorkItem, WorkStatus
 from taskhub.repo.projects import create_project
+from taskhub.repo.work_items import add_dependency
 from taskhub.services.backlog_importer import (
     discover_sources,
     import_backlog,
@@ -539,3 +540,33 @@ async def test_reimport_keeps_done_at(session: AsyncSession, tmp_path: Path) -> 
 
     item = await _ts_item(session)
     assert item.done_at == done_at
+
+
+async def test_reimport_keeps_manual_edge(session: AsyncSession, tmp_path: Path) -> None:
+    """A manual edge survives a re-import: the importer owns only its own edges.
+
+    Needed to repair a graph by hand — a superseded prerequisite no longer holds
+    its dependent, and the next plan import must not delete the replacement edge.
+    """
+
+    _seed_incremental(tmp_path, RUN_002_TASK_ORPHAN)
+    project = await create_project(session, slug="demo", name="Demo", root_path=str(tmp_path))
+    await session.commit()
+    await import_backlog(session, project, skip_backup=True)
+
+    items = list(
+        (await session.execute(select(WorkItem).where(WorkItem.project_id == project.id)))
+        .scalars()
+        .all()
+    )
+    by_external = {item.meta["external_id"]: item for item in items}
+    blocker = by_external["itsf:auto-001:T-6"]
+    blocked = by_external["itsf:auto-002:T-17"]
+    edge = await add_dependency(session, from_id=blocker.id, to_id=blocked.id)
+    await session.commit()
+
+    await import_backlog(session, project, skip_backup=True)
+
+    edges = list((await session.execute(select(Dependency))).scalars().all())
+    assert [stored.id for stored in edges] == [edge.id]
+    assert edges[0].source == "manual"

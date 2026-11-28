@@ -8,6 +8,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **Queue order and manual edges:** `update_task(order_index=...)` moves an item
+  inside its priority band (`get_next_item` sorts by priority, then
+  `order_index`, then `created_at`; imported items all start at `1000`), and the
+  new `link_tasks` MCP tool adds a `blocked_by`/`blocks`/`relates` edge owned by
+  the caller (`source=manual`, idempotent on repeat). The importer reconciles
+  only its own edges, so a manual edge survives a re-import.
 - **Requirements as graph nodes (M17):** `WorkItemType.requirement`, frontmatter
   keys `type`/`parent`/`relates_to`/`meta`/`acceptance_criteria`, parent linking,
   dependency/relation reconciliation on re-import, orphan-parent and

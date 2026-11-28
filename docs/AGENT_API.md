@@ -32,6 +32,8 @@ registered root, so an agent does not need to know slugs at all.
 | `list_projects` | — | `[{slug, name, root_path, ...}]` (archived and the `portfolio` pseudo-project are hidden) |
 | `get_next_item` | `project_slug?`, `cwd?`, `required_skill?` | `{item, project}` or `{item: null, reason}` |
 | `get_context` | `item_id`, `note_limit?` | item, parent, children, blockers, last notes, resource links |
+| `update_task` | `item_id`, `title?`, `description?`, `priority?`, `estimate_hours?`, `due_at?`, `required_skill?`, `acceptance_criteria?`, `meta?`, `order_index?` | updated item; `order_index` moves it inside its priority band |
+| `link_tasks` | `from_id`, `to_id`, `type?` (`blocked_by` \| `blocks` \| `relates`) | manual edge (`source=manual`, survives re-import); `created=false` when it already existed |
 | `change_status` | `item_id`, `status`, `actor?`, `note?` | updated item; writes an audit note |
 | `add_note` | `project_slug`, `content`, `work_item_id?`, `kind?` | note (`attempt`, `blocker`, `insight`, `comment`, `decision`, `handoff`, `ledger`) |
 | `search_notes` | `project_slug`, `query`, `kind?` | matching notes (FTS5 index when available) |
@@ -39,6 +41,16 @@ registered root, so an agent does not need to know slugs at all.
 | `project_audit` | `root?`, `max_depth?` | stale roots, duplicates, uncovered directories, orphaned work |
 | `move_project` | `slug`, `root`, `dry_run?` | re-pointed project (work items stay) |
 | `archive_project` | `slug`, `force?`, `restore?` | soft archive; refuses to hide work items without `force` |
+
+## Order and manual edges
+
+`get_next_item` sorts by `priority`, then `order_index`, then `created_at`.
+Imported items all start at `order_index=1000`, so a plan that needs a specific
+order inside one priority band sets it with `update_task(order_index=...)`.
+
+`link_tasks` is the manual graph edit: the backlog importer reconciles only the
+edges it created itself (`source=itsf-import`), so an edge added by an agent
+survives a re-import. Repeating the same edge is idempotent (`created=false`).
 
 ## REST mirror
 

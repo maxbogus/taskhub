@@ -388,7 +388,7 @@ the tools are prefixed `mcp__taskhub__`.
 
 | Group | Tools |
 |---|---|
-| Tasks | `create_task`, `update_task`, `change_status`, `get_workflow`, `get_context`, `get_next_item`, `list_tasks` |
+| Tasks | `create_task`, `update_task`, `link_tasks`, `change_status`, `get_workflow`, `get_context`, `get_next_item`, `list_tasks` |
 | Projects | `list_projects`, `project_status`, `evaluate_project`, `forecast_project` |
 | Import | `register_projects`, `import_backlog`, `import_all_backlogs`, `import_notes` |
 | Notes & docs | `add_note`, `search_notes`, `export_notes`, `upsert_document`, `get_document`, `list_documents` |
