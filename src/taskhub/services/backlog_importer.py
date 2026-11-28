@@ -780,6 +780,7 @@ def _apply_fields(item: WorkItem, task: ParsedTask, root: Path, now: datetime) -
     """Update an existing item; return True when anything changed."""
 
     changed = False
+    previous_status = item.status
     values: dict[str, Any] = {
         "title": _title(task.title),
         "description": task.description,
@@ -801,7 +802,30 @@ def _apply_fields(item: WorkItem, task: ParsedTask, root: Path, now: datetime) -
         item.archived_at = None
         changed = True
 
+    # A status is a workflow event, not just a field: keep the timestamps
+    # ``gates.change_status`` would have written. Without this, imported
+    # done/review items keep NULL done_at/started_at, and every cycle and
+    # lead-time metric silently skips them (found on jobpilot T-13/T-14).
+    if task.status is WorkStatus.done:
+        if item.done_at is None:
+            item.done_at = now
+            changed = True
+    elif task.status is WorkStatus.archived:
+        # An archived finished task keeps its completion time.
+        if item.archived_at is None:
+            item.archived_at = now
+            changed = True
+    elif item.done_at is not None:
+        item.done_at = None
+        changed = True
+    if task.status in (WorkStatus.in_progress, WorkStatus.review) and item.started_at is None:
+        item.started_at = now
+        changed = True
+
     meta = dict(item.meta or {})
+    if task.status is not previous_status:
+        # Import time, not the real completion time: say so instead of hiding it.
+        meta["status_applied_at"] = now.isoformat()
     meta.update(
         {
             "external_id": task.external_id,

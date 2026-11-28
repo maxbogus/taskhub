@@ -432,3 +432,110 @@ async def test_import_does_not_duplicate_prerequisite_edge(
 
     edges = list((await session.execute(select(Dependency))).scalars().all())
     assert len(edges) == 1
+
+
+STATUS_TIMESTAMP_TASK = """---
+id: TS-1
+title: Timestamped task
+priority: P0
+effort: 4
+unit: hours
+status: {status}
+---
+
+## Problem
+
+Timestamp probe.
+"""
+
+
+def _status_file(tmp_path: Path, status: str) -> Path:
+    path = tmp_path / "docs" / "backlog" / "ts-1.md"
+    _write(path, STATUS_TIMESTAMP_TASK.format(status=status))
+    return path
+
+
+async def _ts_item(session: AsyncSession) -> WorkItem:
+    items = list((await session.execute(select(WorkItem))).scalars().all())
+    return next(item for item in items if item.meta.get("external_id") == "TS-1")
+
+
+async def test_import_stamps_workflow_timestamps(session: AsyncSession, tmp_path: Path) -> None:
+    """A status applied from the file must look like a gates transition.
+
+    Without this, imported ``done``/``review`` items keep ``done_at`` and
+    ``started_at`` NULL and every cycle/lead-time metric silently skips them.
+    """
+
+    _status_file(tmp_path, "done")
+    project = await create_project(session, slug="demo", name="Demo", root_path=str(tmp_path))
+    await session.commit()
+
+    await import_backlog(session, project, skip_backup=True)
+
+    item = await _ts_item(session)
+    assert item.status is WorkStatus.done
+    assert item.done_at is not None
+
+
+async def test_import_stamps_started_at_for_review(session: AsyncSession, tmp_path: Path) -> None:
+    _status_file(tmp_path, "review")
+    project = await create_project(session, slug="demo", name="Demo", root_path=str(tmp_path))
+    await session.commit()
+
+    await import_backlog(session, project, skip_backup=True)
+
+    item = await _ts_item(session)
+    assert item.status is WorkStatus.review
+    assert item.started_at is not None
+
+
+async def test_import_stamps_archived_at(session: AsyncSession, tmp_path: Path) -> None:
+    """M29: `archived` without `archived_at` is a broken archive."""
+
+    _status_file(tmp_path, "archived")
+    project = await create_project(session, slug="demo", name="Demo", root_path=str(tmp_path))
+    await session.commit()
+
+    await import_backlog(session, project, skip_backup=True)
+
+    item = await _ts_item(session)
+    assert item.status is WorkStatus.archived
+    assert item.archived_at is not None
+
+
+async def test_reimport_clears_done_at_when_file_reopens(
+    session: AsyncSession, tmp_path: Path
+) -> None:
+    path = _status_file(tmp_path, "done")
+    project = await create_project(session, slug="demo", name="Demo", root_path=str(tmp_path))
+    await session.commit()
+
+    await import_backlog(session, project, skip_backup=True)
+    item = await _ts_item(session)
+    assert item.done_at is not None
+
+    _write(path, STATUS_TIMESTAMP_TASK.format(status="backlog"))
+    await import_backlog(session, project, skip_backup=True)
+
+    item = await _ts_item(session)
+    assert item.status is WorkStatus.backlog
+    assert item.done_at is None
+
+
+async def test_reimport_keeps_done_at(session: AsyncSession, tmp_path: Path) -> None:
+    """A repeated import must not move the completion time forward."""
+
+    _status_file(tmp_path, "done")
+    project = await create_project(session, slug="demo", name="Demo", root_path=str(tmp_path))
+    await session.commit()
+
+    await import_backlog(session, project, skip_backup=True)
+    item = await _ts_item(session)
+    done_at = item.done_at
+    await session.commit()
+
+    await import_backlog(session, project, skip_backup=True)
+
+    item = await _ts_item(session)
+    assert item.done_at == done_at
