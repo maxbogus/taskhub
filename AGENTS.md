@@ -134,8 +134,10 @@ make eval        # MCP tool contract against the real MCP server (needs npm inst
 ## Notes, ledgers and export
 
 - `services/note_importer.py` imports `docs/ledger/*.jsonl`, `docs/HANDOFF.md`,
-  `docs/notes/`, `docs/sessions/`, `.clinerules/*-ledger*.md` and
-  `~/.cline/memory/*.jsonl` (pseudo-project `memory`).
+  `docs/notes/`, `docs/sessions/`, `.clinerules/*-ledger*.md`,
+  `<project>/docs/backlog/**/notes/*.jsonl` (ITSF run notes: `decisions`,
+  `findings`, `blockers`) and `~/.cline/memory/*.jsonl` (pseudo-project
+  `memory`).
 - Notes are schema-agnostic, linked to tasks via `tickets` ids / task-id tokens,
   and upserted idempotently by `(project_id, external_ref)`.
 - `services/export.py` renders a markdown/JSON digest (notes + linked tasks)
