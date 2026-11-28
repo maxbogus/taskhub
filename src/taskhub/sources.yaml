@@ -153,6 +153,33 @@ sources:
     note_kind: ledger
     ledger_type: rule
 
+  # ITSF runs export their open questions, risks and the validation verdict as
+  # jsonl notes next to the backlog nodes. `note_kind` is explicit: the filename
+  # heuristic knows `decisions` and `findings`, but not `blockers`.
+  - name: backlog-decisions
+    kind: note
+    paths: [["docs", "backlog"]]
+    patterns: ["**/decisions.jsonl"]
+    parser: jsonl_ledger
+    note_kind: decision
+    ledger_type: decision
+
+  - name: backlog-findings
+    kind: note
+    paths: [["docs", "backlog"]]
+    patterns: ["**/findings.jsonl"]
+    parser: jsonl_ledger
+    note_kind: insight
+    ledger_type: finding
+
+  - name: backlog-blockers
+    kind: note
+    paths: [["docs", "backlog"]]
+    patterns: ["**/blockers.jsonl"]
+    parser: jsonl_ledger
+    note_kind: blocker
+    ledger_type: blocker
+
   - name: memory
     kind: note
     root: memory

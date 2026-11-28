@@ -181,3 +181,76 @@ async def test_parse_jsonl_tolerates_dict_fields(tmp_path: Path) -> None:
 
     assert len(notes) == 1
     assert "T-9" in notes[0].task_ids
+
+
+async def test_backlog_notes_are_imported_with_their_kinds(
+    session: AsyncSession, tmp_path: Path
+) -> None:
+    """ITSF notes live next to the backlog nodes; `sources.yaml` fixes their kinds.
+
+    The filename heuristic maps `decisions` and `findings`, but knows nothing
+    about `blockers`, so the kind has to be declared — otherwise a blocker would
+    arrive as a generic ledger entry.
+    """
+    project = await create_project(session, slug="proj", name="Proj", root_path=str(tmp_path))
+    item = await create_item(
+        session,
+        project_id=project.id,
+        title="T-1: API",
+        meta={"external_id": "itsf:run1:T-1", "run_id": "run1"},
+        external_ref="docs/backlog/itsf-run1/T-1.md:itsf:run1:T-1",
+    )
+    await session.commit()
+    notes_dir = tmp_path / "docs" / "backlog" / "itsf-run1" / "notes"
+    _write(
+        notes_dir / "blockers.jsonl",
+        json.dumps(
+            {"id": "itsf:run1:Q-1", "title": "Q-1: контур", "reason": "меняет платежи"},
+            ensure_ascii=False,
+        )
+        + "\n",
+    )
+    _write(
+        notes_dir / "decisions.jsonl",
+        json.dumps(
+            {
+                "id": "itsf:run1:Q-2",
+                "title": "Q-2: ответ заказчика",
+                "decision": "B2C",
+                "tickets": ["itsf:run1:T-1"],
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+    )
+    _write(
+        notes_dir / "findings.jsonl",
+        json.dumps(
+            {"id": "itsf:run1:R-1", "title": "R-1: утечка данных", "status": "high"},
+            ensure_ascii=False,
+        )
+        + "\n",
+    )
+
+    report = await import_notes(session, project, skip_backup=True)
+    await session.commit()
+
+    assert report.created == 3
+    rows = list(
+        (await session.execute(select(Note).where(Note.project_id == project.id))).scalars().all()
+    )
+    kinds = {note.external_ref.split("/")[-1].split(":")[0]: note.kind for note in rows}
+    assert kinds == {
+        "blockers.jsonl": NoteKind.blocker,
+        "decisions.jsonl": NoteKind.decision,
+        "findings.jsonl": NoteKind.insight,
+    }
+    linked = [note for note in rows if note.work_item_id == item.id]
+    assert len(linked) == 1
+    assert linked[0].external_ref.split("/")[-1].startswith("decisions.jsonl:itsf:run1:Q-2")
+
+    again = await import_notes(session, project, skip_backup=True)
+    await session.commit()
+
+    assert again.created == 0
+    assert len(list((await session.execute(select(Note))).scalars().all())) == 3

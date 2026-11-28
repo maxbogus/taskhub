@@ -22,6 +22,7 @@ without the full history).
 | M14 | Portfolio | hidden `portfolio` pseudo-project for root-level files |
 | M15 | API auth | optional `TASKHUB_TOKEN` for the REST API and dashboard |
 | M16 | Registry sync | root-path identity, `sync-projects` / `audit-projects` / `move-project` / `archive-project`, `discovery.exclude`, detached reporting, licence and CI |
+| M17 | Requirement graph | ITSF requirements (`BR/FR/NFR/UC`) as read-only graph nodes, whole-run takeover (`supersede-run`), edge provenance, document refs in node meta, and run notes (open questions, risks, validation verdict) imported next to the backlog |
 
 ## Design decisions worth keeping
 
