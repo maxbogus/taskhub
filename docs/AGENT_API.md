@@ -42,6 +42,95 @@ registered root, so an agent does not need to know slugs at all.
 | `move_project` | `slug`, `root`, `dry_run?` | re-pointed project (work items stay) |
 | `archive_project` | `slug`, `force?`, `restore?` | soft archive; refuses to hide work items without `force` |
 
+## ITSF tools
+
+The framework `idea-to-spec-framework` (ITSF) produces specifications; TaskHub
+tracks the work. These tools let an agent drive ITSF from a chat session
+without leaving the tracker.
+
+**Where the contract lives.** Here, next to the implementation — one source of
+truth (D029). ITSF itself does not know it is called over MCP: its tools are a
+thin wrapper over its existing CLI, so the CLI stays the contract.
+
+**The direction of the dependency is one-way.** TaskHub does not import ITSF
+as a library. The tools work with a run directory as files and call the
+existing commands through `subprocess`. Consequence: TaskHub gains no
+dependency on ITSF, and the tool contract equals the CLI contract.
+
+**One tool — one command.** A tool that did something the CLI cannot do would
+give the documentation and the checks two different truths.
+
+| Tool | Arguments | Returns |
+|---|---|---|
+| `itsf_list_runs` | `out_root?` | `ok`, `out_root`, `run_count`, `runs[]` |
+| `itsf_check_run` | `run_id`, `out_root?` | `ok`, `run_id`, `problem_count`, `problems[]` |
+| `itsf_build_run` | `run_id`, `out_root?`, `tier?` | `ok`, `run_id`, `path`, `created_count`, `skipped_count`, `created[]` |
+| `itsf_export_taskhub` | `run_id`, `dest?`, `out_root?`, `format?` | `ok`, `run_id`, `dest`, `requirements`, `tasks`, `containers`, `problem_count`, `problems[]`, `warnings[]` |
+| `itsf_gate_verdict` | `file`, `gate?` | `ok`, `gate`, `status`, `problem_count`, `missing[]`, `return_to`, `problems[]` |
+
+The `Returns` column is the field list of the tool's response object: the
+tests parse it and check the contract cases against it, so the table and
+`eval/cases/itsf_tool_contract.jsonl` cannot drift apart.
+
+| Tool | ITSF command |
+|---|---|
+| `itsf_list_runs` | `make list-runs` |
+| `itsf_check_run` | `make check-run RUN=<id>` |
+| `itsf_build_run` | `make scaffold RUN=<id>` |
+| `itsf_export_taskhub` | `make taskhub-export RUN=<id> DEST=<dir>` |
+| `itsf_gate_verdict` | `make check-gate FILE=<file>` |
+
+Rules of the contract:
+
+- the run directory is a parameter, never a constant — `out_root` defaults to
+  the ITSF checkout's `output/`;
+- **an error is a response, not an exception.** Every tool answers
+  `ok: false` with the reasons in `problems[]`; nothing escapes to the client
+  as a traceback, because an agent reads the result, it does not catch one;
+- a counter always travels with its list: `run_count` beside `runs[]`,
+  `problem_count` beside `problems[]`, `created_count` beside `created[]`;
+- `itsf_check_run` returns `ok: false` with the problems listed when the run
+  is inconsistent; a missing run directory is the same shape, not a silent
+  success;
+- `itsf_export_taskhub` writes the `docs/backlog/itsf-<run>/` contract that
+  `import-backlog` reads back — the round trip is the point of the tool.
+
+### How the CLI output is read
+
+The ITSF commands print for humans; the tools parse that text. The formats
+below are the contract — a change in the CLI wording is a change in the
+tool's contract.
+
+| Command | Output | How it is read |
+|---|---|---|
+| `make list-runs` | one run id per line | split by lines |
+| `make check-run` | `check-run: FAILED (<dir>) — N problems:` then `  - <problem>` | problem count and the lines after it |
+| `make check-gate` | `check-gate: FAILED (<file>) — N problems:` then `  - <problem>` | same shape as `check-run` |
+| `make scaffold` | `Scaffold: <dir> (tier=base, packs=none, created=N, skipped=M)` | the two counters |
+| `make taskhub-export` | a JSON object | parsed as JSON |
+
+### Paths
+
+`out_root` is relative to the ITSF checkout, and the checkout is found through
+`TASKHUB_ITSF_ROOT` — never hardcoded, so a published package carries no
+personal path. The eval cases use two placeholders instead of machine
+constants: `{itsf_root}` for the checkout and `{tmp_root}` for a scratch
+directory that each run creates for itself.
+
+### Where the contract is checked
+
+The contract is not a document that drifts: the test suite checks it.
+
+| Check | What it proves |
+|---|---|
+| `uv run pytest tests/test_itsf_contract.py` | every documented tool has a case, every case checks documented fields, no machine constants in the arguments, one tool — one ITSF command |
+| `make eval-mock-itsf` | the case set is executable and self-consistent (deterministic replay, no server) |
+| `make eval-itsf` | the real MCP server answers the contract (needs the tools: M-0.3) |
+
+Until the tools exist, the executable cases are expected failures recorded
+as `xfail(strict=True)`: a case that starts passing before its tool is
+implemented is a defect, not a promotion.
+
 ## Order and manual edges
 
 `get_next_item` sorts by `priority`, then `order_index`, then `created_at`.

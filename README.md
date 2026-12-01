@@ -612,6 +612,20 @@ The cases live in `eval/cases/tool_contract.jsonl` (single source of
 truth); `scripts/build_promptfoo_cases.py` converts them for promptfoo.
 Layer 2b needs `npm install` once (promptfoo is a dev dependency).
 
+A second case set covers the ITSF tools — the wrappers over the
+`idea-to-spec-framework` CLI:
+
+| Layer | Command |
+|---|---|
+| 1 — pytest contract | `uv run pytest tests/test_itsf_contract.py` |
+| 2a — deterministic replay | `make eval-mock-itsf` |
+| 2b — real MCP calls | `make eval-itsf` (needs M-0.3: the tools must exist) |
+
+The pytest layer has two levels: the contract's consistency (documentation
+↔ cases ↔ implementation, always green) and its executability (real tool
+calls, expected to fail until the tools are implemented). Both case sets
+share one assertion file, `eval/assertions/contract.js`.
+
 ## Deployment (Docker)
 
 ```bash

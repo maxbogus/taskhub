@@ -1,7 +1,7 @@
 # TaskHub — developer entry points. Run `make` or `make help`.
 
 .DEFAULT_GOAL := help
-.PHONY: help install init-db test test-fast test-cov lint lint-fix format format-check type-check check secrets secrets-scan secrets-staged register-projects sync-dry sync audit build wheel-check publish-dry release-check import import-notes export backup mcp mcp-config web docker-up docker-down prices sync-prices economics eval eval-mock eval-agent eval-seed
+.PHONY: help install init-db test test-fast test-cov lint lint-fix format format-check type-check check secrets secrets-scan secrets-staged register-projects sync-dry sync audit build wheel-check publish-dry release-check import import-notes export backup mcp mcp-config web docker-up docker-down prices sync-prices economics eval eval-mock eval-agent eval-seed eval-itsf eval-mock-itsf
 
 help: ## Show this help
 	@grep -hE '^[a-zA-Z0-9_-]+:.*## ' $(MAKEFILE_LIST) | sed -E 's/:.*## / — /' | sed 's/^/  make /'
@@ -131,6 +131,23 @@ eval: ## Run the MCP contract cases against the real MCP server
 	@mkdir -p docs/evaluation
 	@./node_modules/.bin/promptfoo eval -c eval/promptfooconfig.yaml --no-cache --no-progress-bar -o docs/evaluation/eval-mcp.json 2>&1 | tail -12
 	@uv run python scripts/summarize_eval.py docs/evaluation/eval-mcp.json
+
+# ITSF tools (M-0.2). Their own allowlist, their own case set: the tools
+# wrap the ITSF CLI, the economics tools wrap the tracker.
+#
+# `eval-itsf` fails until the tools are implemented (M-0.3) — the server has
+# no ITSF tools yet, so every case reports "tool not found". The pytest
+# contract (tests/test_itsf_contract.py) checks the contract itself and is
+# green today.
+eval-mock-itsf: ## Replay the ITSF contract cases deterministically (CI-safe)
+	@uv run python scripts/build_promptfoo_cases.py
+	@./node_modules/.bin/promptfoo eval -c eval/promptfooconfig.itsf.mock.yaml --no-cache --no-progress-bar 2>&1 | tail -12
+
+eval-itsf: ## Run the ITSF contract cases against the real MCP server (needs M-0.3)
+	@uv run python scripts/build_promptfoo_cases.py
+	@mkdir -p docs/evaluation
+	@./node_modules/.bin/promptfoo eval -c eval/promptfooconfig.itsf.yaml --no-cache --no-progress-bar -o docs/evaluation/eval-mcp-itsf.json 2>&1 | tail -12
+	@uv run python scripts/summarize_eval.py docs/evaluation/eval-mcp-itsf.json
 
 # Layer 3 drives the real MCP tools with a local model. It needs Ollama,
 # so it is not part of CI — the pytest contract marks it `slow`.

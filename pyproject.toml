@@ -95,8 +95,11 @@ files = ["src/taskhub", "scripts"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+# An expected failure that starts passing is a defect, not a promotion: the
+# contract case stopped testing what it claims.
+xfail_strict = true
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "scripts"]
 # Маркеры eval-слоёв: `mock` — детерминированный replay (всегда зелёный,
 # идёт в CI), `slow` — прогон с живой моделью (вне CI).
 markers = [

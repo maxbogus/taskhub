@@ -8,6 +8,23 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **ITSF tool contract (M-0.2):** `eval/cases/itsf_tool_contract.jsonl` holds
+  nine cases for the five ITSF tools (`itsf_list_runs`, `itsf_check_run`,
+  `itsf_build_run`, `itsf_export_taskhub`, `itsf_gate_verdict`), and
+  `docs/AGENT_API.md` documents their names, arguments, response fields and
+  the CLI output each tool parses. The contract is checkable today:
+  `tests/test_itsf_contract.py` verifies that the documentation, the cases
+  and the implementation agree, and the executability cases are recorded as
+  expected failures until the tools are implemented (M-0.3) — an unexpected
+  success is reported as a defect, not as a green test.
+- **Path placeholders in the contract cases:** `{itsf_root}`, `{tmp_root}`,
+  `{case_root}` and `{required_case_root}` replace the machine constants a
+  case used to carry, so a case works on any machine and does not depend on
+  the order of the run (promptfoo evaluates cases in parallel).
+- `make eval-mock-itsf` and `make eval-itsf` — the promptfoo run for the ITSF
+  case set, with its own tool allowlist.
+- `eval/assertions/contract.js` — one assertion file for every case set, so
+  the economics and ITSF contracts cannot drift into two copies of the rules.
 - **Queue order and manual edges:** `update_task(order_index=...)` moves an item
   inside its priority band (`get_next_item` sorts by priority, then
   `order_index`, then `created_at`; imported items all start at `1000`), and the
