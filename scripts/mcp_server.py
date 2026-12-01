@@ -7,9 +7,13 @@ That interpreter does not have the project's dependencies, so this script
 re-executes itself with the project virtualenv before starting the
 server.
 
-The database is a throwaway one under ``TASKHUB_HOME``-independent
-``TASKHUB_EVAL_DB`` path, seeded with a single ``demo`` project so the
-eval cases have something to talk about. The seed is idempotent.
+The database is a throwaway one, separate from the working database: the
+eval run must not read the tasks of the real projects, and it must not
+write into them either. The path comes from ``TASKHUB_EVAL_DB`` and
+defaults to a file in the system temporary directory.
+
+The database is seeded with a single ``demo`` project so the eval cases
+have something to talk about. The seed is idempotent.
 
 Usage:
     python scripts/mcp_server.py
@@ -19,10 +23,33 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 VENV_PYTHON = PROJECT_ROOT / ".venv" / "bin" / "python"
+
+#: Environment variable with the path of the throwaway eval database.
+EVAL_DB_ENV = "TASKHUB_EVAL_DB"
+
+
+def eval_db_url() -> str:
+    """Build the URL of the throwaway database the eval server works on.
+
+    The working database is off limits: an eval run that reads the tasks of
+    the real projects changes their state, and one that writes into them
+    corrupts the tracker.
+
+    Returns:
+        The database URL.
+    """
+    configured = os.environ.get(EVAL_DB_ENV, "").strip()
+    if configured:
+        path = Path(configured).expanduser()
+    else:
+        path = Path(tempfile.gettempdir()) / "taskhub-eval" / "eval.db"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return f"sqlite+aiosqlite:///{path}"
 
 
 def _reexec_in_venv() -> None:
@@ -54,8 +81,11 @@ def _prepare_database() -> None:
     from taskhub.models import Project
     from taskhub.repo.projects import create_project
 
+    db_url = eval_db_url()
+    os.environ["TASKHUB_DB_URL"] = db_url
+
     async def seed() -> None:
-        await init_db()
+        await init_db(db_url)
         async with session_scope() as session:
             existing = (
                 await session.execute(select(Project).where(Project.slug == "demo"))
