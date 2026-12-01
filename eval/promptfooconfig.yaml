@@ -44,53 +44,10 @@ defaultTest:
     # получил бы в промпте пустую строку и не знал бы, какой тул звать.
     transformVars: file://../scripts/promptfoo_transform.py
   assert:
+    # Проверка контракта живёт в файле: оба набора кейсов (экономика и ITSF)
+    # читают один и тот же ассерт, и две копии правил не разъезжаются.
     - type: javascript
-      value: |
-        // Проверяется контракт кейса из eval/cases/tool_contract.jsonl.
-        //
-        // Вывод MCP-провайдера — JSON-массив блоков контента, внутри
-        // которого лежит JSON ответа тула. Поэтому разбор двухуровневый:
-        // сначала контент, затем сам ответ.
-        let expect = {};
-        try { expect = JSON.parse(context.vars.expect || '{}'); } catch (e) { expect = {}; }
-
-        let raw = output || '';
-        try {
-          const blocks = JSON.parse(raw);
-          if (Array.isArray(blocks) && blocks.length && blocks[0].text) {
-            raw = blocks[0].text;
-          }
-        } catch (e) { /* ответ не JSON — работаем со строкой как есть */ }
-
-        let payload = null;
-        try { payload = JSON.parse(raw); } catch (e) { payload = null; }
-
-        const problems = [];
-
-        if (expect.status === 'error') {
-          const needle = expect.error_contains || '';
-          if (needle && !raw.includes(needle)) {
-            problems.push(`ожидалась ошибка с "${needle}", получено: ${raw.slice(0, 200)}`);
-          }
-        } else {
-          for (const [key, value] of Object.entries(expect.json_contains || {})) {
-            if (!payload || !(key in payload)) {
-              problems.push(`нет обязательного поля: ${key}`);
-            } else if (payload[key] !== value) {
-              problems.push(`${key}: ожидалось ${value}, получено ${payload[key]}`);
-            }
-          }
-          for (const [key, value] of Object.entries(expect.json_path_equals || {})) {
-            if (!payload || !(key in payload)) {
-              problems.push(`нет поля: ${key}`);
-            } else if (JSON.stringify(payload[key]) !== JSON.stringify(value)) {
-              problems.push(`${key}: ожидалось ${JSON.stringify(value)}, получено ${JSON.stringify(payload[key])}`);
-            }
-          }
-        }
-
-        if (problems.length === 0) return { pass: true, score: 1, reason: 'контракт выполнен' };
-        return { pass: false, score: 0, reason: problems.join('; ') };
+      value: file://./assertions/contract.js
 
 # Файл генерируется из tool_contract.jsonl скриптом
 # scripts/build_promptfoo_cases.py: один источник истины на оба слоя.

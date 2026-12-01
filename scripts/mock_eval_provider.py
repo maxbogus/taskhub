@@ -22,19 +22,26 @@ import sys
 from pathlib import Path
 from typing import Any
 
-CASES_FILE = Path(__file__).resolve().parent.parent / "eval" / "cases" / "tool_contract.jsonl"
+#: Case sets the replay knows about.
+#:
+#: The replay answers from the case contract, so it must know every case of
+#: every set — otherwise a case of a second set is reported as unknown.
+CASE_SETS = ("tool_contract.jsonl", "itsf_tool_contract.jsonl")
 
 
 def load_cases() -> dict[str, dict[str, Any]]:
-    """Load the contract cases by their identifier."""
-    if not CASES_FILE.is_file():
-        return {}
+    """Load the contract cases of every set by their identifier."""
     cases: dict[str, dict[str, Any]] = {}
-    for line in CASES_FILE.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
+    cases_dir = Path(__file__).resolve().parent.parent / "eval" / "cases"
+    for source_name in CASE_SETS:
+        source = cases_dir / source_name
+        if not source.is_file():
             continue
-        case = json.loads(line)
-        cases[str(case.get("id", ""))] = case
+        for line in source.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            case = json.loads(line)
+            cases[str(case.get("id", ""))] = case
     return cases
 
 

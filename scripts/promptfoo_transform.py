@@ -12,12 +12,26 @@ transform flattens the case into the two variables the provider needs:
 The same file also backs the deterministic replay
 (``scripts/mock_eval_provider.py``), so the case set stays the single
 source of truth for both layers.
+
+The ITSF case set uses two path placeholders (``{itsf_root}``,
+``{tmp_root}``) instead of machine constants. They are resolved here with
+the same helper the pytest contract uses (``scripts/contract_cases.py``),
+so the two layers cannot resolve a case differently.
 """
 
 from __future__ import annotations
 
 import json
+import sys
+from pathlib import Path
 from typing import Any
+
+# Paths are resolved from the file itself: promptfoo loads the module directly.
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from contract_cases import prepare_case  # noqa: E402
 
 
 def _case(vars_block: dict[str, Any]) -> dict[str, Any]:
@@ -46,6 +60,44 @@ def _case(vars_block: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
+def _needs_placeholders(args: Any) -> bool:
+    """Tell whether the arguments still carry a path placeholder.
+
+    Args:
+        args: The arguments of the case.
+
+    Returns:
+        True when a placeholder is present.
+    """
+    if isinstance(args, str):
+        return any(
+            marker in args
+            for marker in ("{itsf_root}", "{tmp_root}", "{case_root}", "{required_case_root}")
+        )
+    if isinstance(args, list):
+        return any(_needs_placeholders(item) for item in args)
+    if isinstance(args, dict):
+        return any(_needs_placeholders(item) for item in args.values())
+    return False
+
+
+def _prepare(case: dict[str, Any]) -> dict[str, Any] | None:
+    """Resolve the placeholders of a case.
+
+    Args:
+        case: The case as stored in the jsonl file.
+
+    Returns:
+        The prepared case, or None when the ITSF checkout is not available:
+        the caller then keeps the case as it is and the run reports a
+        failure instead of a crash.
+    """
+    try:
+        return prepare_case(case)
+    except FileNotFoundError:
+        return None
+
+
 def transform_vars(vars_block: dict[str, Any]) -> dict[str, Any]:
     """Build the prompt variables for one case.
 
@@ -59,10 +111,19 @@ def transform_vars(vars_block: dict[str, Any]) -> dict[str, Any]:
     if not case:
         return {}
 
-    tool = str(case.get("tool", ""))
     args = case.get("args") or {}
     expect = case.get("expect") or {}
 
+    # Path placeholders are resolved here, not in the config: the config must
+    # not know about the machine, and a case must not store one. The same
+    # helper the pytest contract uses does the work, so the two layers
+    # cannot resolve a case differently.
+    if _needs_placeholders(args):
+        prepared = _prepare(case)
+        if prepared is not None:
+            args = prepared["args"]
+
+    tool = str(case.get("tool", ""))
     result: dict[str, Any] = {
         "tool_call": json.dumps({"tool": tool, "args": args}, ensure_ascii=False),
         "expect": json.dumps(expect, ensure_ascii=False),

@@ -1,0 +1,35 @@
+# promptfoo — детерминированный replay ITSF-контракта (M-0.2, слой 2a).
+#
+# Провайдер exec запускает scripts/mock_eval_provider.py, который
+# возвращает заранее зафиксированный вердикт для каждого кейса. Никаких
+# сетевых вызовов, токенов и запуска MCP-сервера — прогон
+# воспроизводим, годится для CI.
+#
+# Запуск: make eval-mock-itsf
+#
+# Тот же набор кейсов, что и в реальном прогоне:
+# eval/cases/itsf_tool_contract.jsonl
+
+description: "TaskHub — MCP-контракт ITSF-тулов (детерминированный replay)"
+
+providers:
+  - id: exec:python3 ../scripts/mock_eval_provider.py
+    label: deterministic-replay
+
+prompts:
+  - id: tool-call
+    raw: "{{tool_call}}"
+
+evaluateOptions:
+  maxConcurrency: 1
+
+defaultTest:
+  options:
+    transformVars: file://../scripts/promptfoo_transform.py
+  assert:
+    - type: contains
+      value: "PASS"
+
+# Файл генерируется из itsf_tool_contract.jsonl скриптом
+# scripts/build_promptfoo_cases.py: один источник истины на оба слоя.
+tests: file://./cases/itsf_tool_contract.promptfoo.jsonl

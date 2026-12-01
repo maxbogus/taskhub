@@ -1,0 +1,58 @@
+# promptfoo — реальные MCP-вызовы ITSF-тулов (M-0.2, слой 2b).
+#
+# Отдельный конфиг, а не второй набор в общем: у провайдера один allowlist
+# тулов, а ITSF-тулы и тулы экономики — разные инструменты с разными
+# командами за спиной.
+#
+# Модель не нужна: тестируется сам сервер и контракт тулов. Assertions
+# детерминированные — общий файл eval/assertions/contract.js.
+#
+# Запуск: make eval-itsf
+#
+# Набор кейсов общий с pytest-контрактом (tests/test_itsf_contract.py):
+# eval/cases/itsf_tool_contract.jsonl — один источник истины.
+#
+# ВНИМАНИЕ: до M-0.3 (реализация тулов) прогон падает — тулов ещё нет на
+# сервере. Это ожидаемо, и это не дефект контракта: слой согласованности
+# (pytest) проверяет контракт без вызовов.
+
+description: "TaskHub — MCP-контракт ITSF-тулов (реальный MCP-вызов)"
+
+providers:
+  - id: mcp
+    label: taskhub-mcp
+    config:
+      enabled: true
+      server:
+        path: ../scripts/mcp_server.py
+        name: taskhub
+      # Allowlist: только ITSF-тулы. Случайный вызов write-тула
+      # в read-сценарии невозможен.
+      tools:
+        - itsf_list_runs
+        - itsf_check_run
+        - itsf_build_run
+        - itsf_export_taskhub
+        - itsf_gate_verdict
+
+prompts:
+  - id: tool-call
+    raw: '{{tool_call}}'
+
+# Кейсы идут параллельно (maxConcurrency по умолчанию 4), поэтому каждый
+# кейс получает свой каталог — порядок прогона не влияет на результат.
+evaluateOptions:
+  maxConcurrency: 1
+
+defaultTest:
+  options:
+    # Трансформ разворачивает кейс в JSON-вызов тула и подставляет
+    # плейсхолдеры путей ({itsf_root}, {tmp_root}, {case_root}).
+    transformVars: file://../scripts/promptfoo_transform.py
+  assert:
+    - type: javascript
+      value: file://./assertions/contract.js
+
+# Файл генерируется из itsf_tool_contract.jsonl скриптом
+# scripts/build_promptfoo_cases.py: один источник истины на оба слоя.
+tests: file://./cases/itsf_tool_contract.promptfoo.jsonl
