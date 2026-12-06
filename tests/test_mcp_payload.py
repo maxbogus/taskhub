@@ -41,23 +41,44 @@ from taskhub.repo.work_items import create_item
 from tests.mcp_helpers import tool_bytes, tool_data, tool_text
 
 #: Budgets in bytes. Twice the measured value, see the module docs.
-BUDGET_LIST_BYTES = 20 * 1024
+BUDGET_LIST_BYTES = 6 * 1024
 BUDGET_SUMMARY_BYTES = 2 * 1024
 BUDGET_ACK_BYTES = 400
 BUDGET_NOTES_BYTES = 8 * 1024
-BUDGET_PROJECTS_BYTES = 6 * 1024
-BUDGET_TOOLS_BYTES = 21 * 1024
+BUDGET_PROJECTS_BYTES = 5 * 1024
+BUDGET_TASK_BYTES = 1 * 1024
+BUDGET_FIND_BYTES = 512
+BUDGET_TOOLS_BYTES = 17 * 1024
 
 #: Default projection of a listed item: what a queue actually needs.
 LISTED_FIELDS = {
+    "id",
+    "title",
+    "status",
+    "priority",
+}
+
+#: Default projection of a single task: the metadata, not the prose.
+TASK_FIELDS = {
     "id",
     "type",
     "title",
     "status",
     "priority",
-    "order_index",
     "estimate_hours",
+    "due_at",
+    "required_skill",
+    "external_id",
+    "parent_id",
+    "has",
+    "links",
 }
+
+#: A longer description is a paragraph the caller pays for on every call.
+MAX_DESCRIPTION_CHARS = 140
+
+#: What a single-task read always carries, even when the row is mostly empty.
+TASK_REQUIRED = {"id", "type", "title", "status", "priority", "has", "links"}
 
 NOTE_BODY = "Postgres миграция: " + ("подробности решения. " * 230)  # ~5 KB
 
@@ -180,13 +201,13 @@ async def test_list_tasks_has_no_empty_fields(big_project: str) -> None:
 
 
 async def test_list_tasks_projection_is_minimal(big_project: str) -> None:
-    """A queue needs the id, the title and the ordering keys — nothing else."""
+    """A queue needs the id, the title, the status and the priority — nothing else."""
 
     payload = tool_data(await _call("list_tasks", {"project_slug": big_project}))
 
     assert payload["items"], "the fixture must produce items"
     for item in payload["items"]:
-        assert set(item) <= LISTED_FIELDS, f"unexpected fields: {set(item) - LISTED_FIELDS}"
+        assert set(item) == LISTED_FIELDS, f"unexpected fields: {set(item) ^ LISTED_FIELDS}"
 
 
 async def test_list_tasks_fields_allowlist(big_project: str) -> None:
@@ -312,11 +333,12 @@ async def test_get_context_truncates_note_bodies(big_project: str) -> None:
 
     assert len(note["snippet"]) <= 280
     assert note["note_id"] == note_id
-    assert note["links"]["full"] == f"task://{item_id}"
+    assert "links" not in note, "one identical URI per note is noise"
+    assert payload["links"]["doc"] == f"task://{item_id}"
 
 
 async def test_list_projects_omits_paths_by_default(many_projects: None) -> None:
-    """A hundred projects, no absolute paths, no empty counters."""
+    """A hundred projects: slugs and counters, no names, no absolute paths."""
 
     result = await _call("list_projects", {})
     payload = tool_data(result)
@@ -324,8 +346,19 @@ async def test_list_projects_omits_paths_by_default(many_projects: None) -> None
     assert tool_bytes(result) <= BUDGET_PROJECTS_BYTES
     projects = payload["projects"]
     assert len(projects) == 100
-    assert set(projects[0]) <= {"slug", "name", "by_status"}
+    for project in projects:
+        assert set(project) <= {"slug", "by_status"}, "the default entry carries no name"
     assert payload["count"] == 100
+
+
+async def test_list_projects_full_restores_names_and_paths(many_projects: None) -> None:
+    """``full=true`` is the registry view: names and roots come back."""
+
+    payload = tool_data(await _call("list_projects", {"full": True}))
+    project = payload["projects"][0]
+
+    assert {"slug", "name", "root_path"} <= set(project)
+    assert project["root_path"].startswith("/home/example/")
 
 
 def _has_title_key(schema: Any) -> bool:
@@ -385,3 +418,129 @@ async def test_archived_and_requirements_stay_hidden(big_project: str) -> None:
 
     assert "FR-1: требование" not in titles
     assert "Архивная задача" not in titles
+
+
+async def test_tool_descriptions_are_one_line_and_markup_free() -> None:
+    """A description is a label, not a docstring full of RST markup.
+
+    The whole ``tools/list`` reply is charged to every session, and a double
+    backtick tells the model nothing that a plain word does not.
+    """
+
+    definitions = await server.mcp.list_tools()
+
+    for definition in definitions:
+        description = definition.description or ""
+        assert description, f"{definition.name}: empty description"
+        assert "\n" not in description, f"{definition.name}: multi-line description"
+        assert "`" not in description, f"{definition.name}: markup in the description"
+        assert len(description) <= MAX_DESCRIPTION_CHARS, f"{definition.name}: too long"
+
+
+def _null_branches(schema: Any) -> list[str]:
+    """Return the paths of ``{"type": "null"}`` union members in a schema."""
+
+    found: list[str] = []
+    if isinstance(schema, dict):
+        for branch in schema.get("anyOf") or []:
+            if isinstance(branch, dict) and branch.get("type") == "null":
+                found.append("anyOf")
+        for value in schema.values():
+            found.extend(_null_branches(value))
+    elif isinstance(schema, list):
+        for entry in schema:
+            found.extend(_null_branches(entry))
+    return found
+
+
+async def test_input_schemas_carry_no_null_branches() -> None:
+    """``anyOf: [string, null]`` is noise: omitting an argument already means null."""
+
+    definitions = await server.mcp.list_tools()
+
+    for definition in definitions:
+        assert not _null_branches(definition.inputSchema), definition.name
+
+
+async def test_get_task_returns_metadata_not_the_prose(big_project: str) -> None:
+    """One task: the fields a decision needs, a flag for the text, no body."""
+
+    created = tool_data(
+        await _call(
+            "create_task",
+            {
+                "project_slug": big_project,
+                "title": "Задача с описанием",  # noqa: RUF001
+                "priority": 1,
+                "description": "Длинное описание решения. " * 200,
+            },
+        )
+    )
+
+    result = await _call("get_task", {"item_id": created["id"]})
+    payload = tool_data(result)
+
+    assert TASK_REQUIRED <= set(payload) <= TASK_FIELDS
+    assert payload["has"] == {"description": True, "acceptance_criteria": False}
+    assert payload["links"]["doc"] == f"task://{created['id']}"
+    assert "description" not in payload, "the body is one fields= away"
+    assert tool_bytes(result) <= BUDGET_TASK_BYTES
+
+
+async def test_get_task_widens_on_request(big_project: str) -> None:
+    """The prose and the blob arrive only when they are named."""
+
+    created = tool_data(
+        await _call(
+            "create_task",
+            {
+                "project_slug": big_project,
+                "title": "С метаданными",  # noqa: RUF001
+                "priority": 2,
+                "description": "Короткое описание решения.",
+            },
+        )
+    )
+    await _call("update_task", {"item_id": created["id"], "meta": {"rice": {"R": 9}}})
+
+    payload = tool_data(
+        await _call("get_task", {"item_id": created["id"], "fields": ["description", "meta"]})
+    )
+
+    assert payload["description"] == "Короткое описание решения."
+    assert payload["meta"]["rice"]["R"] == 9
+    # The tool raises; FastMCP would wrap it into a ToolError on the wire.
+    with pytest.raises(ValueError, match="unknown field"):
+        await tools.get_task(created["id"], fields=["nope"])
+
+
+async def test_find_project_resolves_by_slug_name_and_path(many_projects: None) -> None:
+    """A project is found by what a human calls it — not by listing the registry."""
+
+    by_slug = await _call("find_project", {"query": "filler-42"})
+    assert tool_data(by_slug)["matches"][0]["slug"] == "filler-42"
+    assert tool_bytes(by_slug) <= BUDGET_FIND_BYTES
+
+    by_name = tool_data(await _call("find_project", {"query": "project 42"}))
+    assert by_name["matches"][0]["slug"] == "filler-42"
+
+    by_path = tool_data(
+        await _call(
+            "find_project",
+            {
+                "query": (
+                    "/home/example/Repositories/domain/"
+                    "filler-13-checkout-with-a-long-path/docs/backlog"
+                )
+            },
+        )
+    )
+    assert by_path["matches"][0]["slug"] == "filler-13"
+
+
+async def test_find_project_unknown_query_is_an_empty_answer(many_projects: None) -> None:
+    """No match is a normal answer, not an exception."""
+
+    payload = tool_data(await _call("find_project", {"query": "нет-такого-проекта"}))
+
+    assert payload == {"matches": [], "count": 0}

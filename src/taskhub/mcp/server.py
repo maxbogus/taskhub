@@ -1,7 +1,8 @@
 """FastMCP entry point for TaskHub.
 
-The server answers with **one compact copy** of every payload. Three levers do
-that, and all of them live here rather than in the tools:
+The server answers with **one compact copy** of every payload, and publishes a
+**thin** tool surface. Four levers do that, and all of them live here rather
+than in the tools:
 
 * ``structured_output=False`` on registration — no ``outputSchema`` per tool
   (it cost ~5 KB of every session's ``tools/list`` and forced a second copy of
@@ -9,7 +10,10 @@ that, and all of them live here rather than in the tools:
 * ``call_tool`` is overridden to rebuild the reply through
   :func:`taskhub.mcp.reply.as_result` — compact JSON, no ``indent=2``, no
   per-item content blocks, no duplicated ``structuredContent``;
-* ``list_tools`` strips pydantic's ``title`` keys from the published schemas.
+* ``list_tools`` publishes a one-line, markup-free description
+  (:func:`taskhub.mcp.reply.publish_description`) instead of the docstring;
+* ``list_tools`` strips pydantic's ``title`` keys and collapses
+  ``anyOf: [X, null]`` unions (:func:`taskhub.mcp.reply.squash_nullable`).
 """
 
 from __future__ import annotations
@@ -23,7 +27,7 @@ from mcp.types import Tool as MCPTool
 
 from taskhub.config import get_settings
 from taskhub.mcp import resources, tools
-from taskhub.mcp.reply import as_result, strip_titles
+from taskhub.mcp.reply import as_result, publish_description, squash_nullable, strip_titles
 
 _settings = get_settings()
 
@@ -53,11 +57,12 @@ class TaskHubMCP(FastMCP):
         return cast("Sequence[ContentBlock] | dict[str, Any]", payload)
 
     async def list_tools(self) -> list[MCPTool]:
-        """Publish the tool surface without pydantic ``title`` noise."""
+        """Publish the tool surface without markup, title or null-branch noise."""
 
         definitions = await super().list_tools()
         for definition in definitions:
-            definition.inputSchema = strip_titles(definition.inputSchema)
+            definition.inputSchema = squash_nullable(strip_titles(definition.inputSchema))
+            definition.description = publish_description(definition.description)
         return definitions
 
 
@@ -76,8 +81,10 @@ _register(tools.link_tasks)
 _register(tools.change_status)
 _register(tools.get_workflow)
 _register(tools.get_context)
+_register(tools.get_task)
 _register(tools.get_next_item)
 _register(tools.list_projects)
+_register(tools.find_project)
 _register(tools.project_summary)
 _register(tools.project_status)
 _register(tools.evaluate_project)

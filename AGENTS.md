@@ -102,6 +102,15 @@ make eval        # MCP tool contract against the real MCP server (needs npm inst
   `structuredContent` only with `TASKHUB_MCP_STRUCTURED=1`. `list_tasks` is a
   page (`limit=20`, `next_offset`), write tools answer with an ack, notes travel
   as snippets. Budgets live in `tests/test_mcp_payload.py`.
+- Minimal by default, extra fields on request: `list_tasks` projects
+  `id, title, status, priority`, `get_task` answers metadata plus
+  `has{description, acceptance_criteria}`, and the prose/`meta` arrive only with
+  `fields=[...]`. `list_projects` is a `{slug, by_status}` discovery map; one
+  project is resolved with `find_project(query)` (name, slug or path).
+- The published tool surface is thin: one-line markup-free descriptions
+  (`reply.publish_description`), no pydantic `title` keys, no `anyOf: [X, null]`
+  unions (`reply.squash_nullable`). `GET /api/projects/{slug}/items` widens the
+  projection for the dashboard columns explicitly.
 
 ## Agent economics (M11)
 

@@ -130,10 +130,12 @@ async def api_project_items(
 ) -> list[dict[str, Any]]:
     """One page of work items for a project.
 
-    The MCP tool answers with ``{items, count, truncated, next_offset}``; the
-    REST endpoint keeps the plain list its callers already parse. Requirements
-    are reference nodes, so they stay hidden unless ``include_requirements``
-    is set — the same contract as the MCP tool.
+    The MCP tool answers with ``{items, count, truncated, next_offset}`` and a
+    narrow default projection (``id, title, status, priority``); the REST
+    endpoint keeps the plain list its callers already parse and widens the
+    projection to the columns the dashboard renders. Requirements are reference
+    nodes, so they stay hidden unless ``include_requirements`` is set — the same
+    contract as the MCP tool.
     """
 
     page = await _guard(
@@ -142,6 +144,8 @@ async def api_project_items(
             status=status,
             limit=limit,
             offset=offset,
+            # The default projection plus the columns the dashboard renders.
+            fields=[*tools.LISTED_FIELDS, "type", "estimate_hours"],
             include_requirements=include_requirements,
         )
     )

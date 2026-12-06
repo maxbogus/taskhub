@@ -65,8 +65,8 @@ def as_result(data: Any) -> CallToolResult:
 def strip_titles(schema: dict[str, Any]) -> dict[str, Any]:
     """Drop pydantic's ``title`` keys from a JSON schema.
 
-    Pydantic emits a ``title`` for every property; a 48-tool surface carries
-    219 of them (~5 KB) and no client reads a single one.
+    Pydantic emits a ``title`` for every property; the 51-tool surface carries
+    233 of them (~6 KB) and no client reads a single one.
     """
 
     if isinstance(schema, dict):
@@ -74,3 +74,68 @@ def strip_titles(schema: dict[str, Any]) -> dict[str, Any]:
     if isinstance(schema, list):
         return [strip_titles(entry) for entry in schema]
     return schema
+
+
+def squash_nullable(schema: Any) -> Any:
+    """Collapse ``anyOf: [X, {"type": "null"}]`` into a plain ``X``.
+
+    An ``Optional[str]`` argument is published as a two-branch union plus
+    ``"default": null`` — three keys that tell the caller what it already
+    knows: omit the argument and it is null. 31 of 51 tools carried that
+    union, ~2 KB of every session's ``tools/list``. The Python signature keeps
+    ``str | None = None``, so an explicit ``null`` is still accepted.
+    """
+
+    if isinstance(schema, dict):
+        branches = schema.get("anyOf")
+        if isinstance(branches, list):
+            rest = [
+                branch
+                for branch in branches
+                if not (isinstance(branch, dict) and branch.get("type") == "null")
+            ]
+            if len(rest) == 1 and len(rest) < len(branches) and isinstance(rest[0], dict):
+                merged = {
+                    key: value for key, value in schema.items() if key not in {"anyOf", "default"}
+                }
+                merged.update(rest[0])
+                return squash_nullable(merged)
+        return {
+            key: squash_nullable(value)
+            for key, value in schema.items()
+            if not (key == "default" and value is None)
+        }
+    if isinstance(schema, list):
+        return [squash_nullable(entry) for entry in schema]
+    return schema
+
+
+#: How long a published tool description may be.
+DESCRIPTION_LIMIT = 140
+
+
+def publish_description(docstring: str | None, limit: int = DESCRIPTION_LIMIT) -> str:
+    """Turn a docstring into the single line the tool list shows.
+
+    FastMCP publishes the whole docstring as the tool ``description``: RST
+    markup (double backticks), the indentation of a multi-paragraph body and
+    the trailing newline all travel to the model in every session. The
+    docstring stays for the developer; the wire carries the first paragraph,
+    stripped to plain words and cut at a word boundary.
+
+    Args:
+        docstring: The function's docstring, possibly empty.
+        limit: Maximum length of the published line.
+
+    Returns:
+        One line, no markup, no trailing whitespace.
+    """
+
+    if not docstring:
+        return ""
+    first = docstring.strip().split("\n\n")[0]
+    collapsed = " ".join(first.replace("``", "").replace("`", "").split())
+    if len(collapsed) <= limit:
+        return collapsed
+    cut = collapsed[:limit].rsplit(" ", 1)[0].rstrip(",;:") or collapsed[:limit]
+    return cut if cut.endswith(".") else f"{cut}."

@@ -36,7 +36,7 @@ from taskhub.repo.documents import get_document as repo_get_document
 from taskhub.repo.documents import list_documents as repo_list_documents
 from taskhub.repo.notes import add_note as repo_add_note
 from taskhub.repo.notes import search_notes as repo_search_notes
-from taskhub.repo.projects import get_project_by_slug
+from taskhub.repo.projects import find_project_by_path, get_project_by_slug
 from taskhub.repo.projects import list_projects as repo_list_projects
 from taskhub.repo.templates import get_template as repo_get_template
 from taskhub.repo.templates import list_templates as repo_list_templates
@@ -151,6 +151,17 @@ def _ref(item: WorkItem | None) -> dict[str, Any] | None:
     return {"id": item.id, "title": item.title, "status": item.status.value}
 
 
+def _queue_row(item: WorkItem) -> dict[str, Any]:
+    """The four keys a queue row needs; the effort is one ``fields=`` away."""
+
+    return {
+        "id": item.id,
+        "title": item.title,
+        "status": item.status.value,
+        "priority": item.priority,
+    }
+
+
 #: Every field ``serialize_item`` can project.
 ITEM_FIELDS: tuple[str, ...] = (
     "id",
@@ -173,16 +184,30 @@ ITEM_FIELDS: tuple[str, ...] = (
     "acceptance_criteria",
 )
 
-#: What a queue view needs: identity, ordering keys and effort.
-LISTED_FIELDS: tuple[str, ...] = (
+#: What a queue view needs: identity, the state and the priority band.
+#:
+#: The ordering keys are implicit — the page is already sorted by ``priority``,
+#: then ``order_index``, then ``created_at`` — and the effort lives behind
+#: ``fields=`` or :func:`get_task`. Seven fields cost 4.1 KB per page of 20;
+#: these four cost 2.9 KB.
+LISTED_FIELDS: tuple[str, ...] = ("id", "title", "status", "priority")
+
+#: What a single-task read carries before anyone asks for prose or the blob.
+TASK_FIELDS: tuple[str, ...] = (
     "id",
     "type",
     "title",
     "status",
     "priority",
-    "order_index",
     "estimate_hours",
+    "due_at",
+    "required_skill",
+    "external_id",
+    "parent_id",
 )
+
+#: How many candidates a name lookup answers with.
+FIND_PROJECT_LIMIT = 5
 
 
 def _item_value(item: WorkItem, name: str) -> Any:
@@ -359,16 +384,48 @@ async def get_context(item_id: str, note_limit: int = 5) -> dict[str, Any]:
                     "author": note.author,
                     "created_at": note.created_at.isoformat(),
                     "truncated": len(note.content) > CONTEXT_SNIPPET_CHARS,
-                    "links": {"full": f"task://{item.id}"},
                 }
                 for note in notes
             ],
+            # One links block: repeating the same URI on every note is noise.
             "links": {
-                "task": f"task://{item.id}",
+                "doc": f"task://{item.id}",
                 "context": f"task://{item.id}/context",
-                "backlog": f"project://{project.slug}/backlog" if project else None,
+                **({"backlog": f"project://{project.slug}/backlog"} if project else {}),
             },
         }
+
+
+async def get_task(item_id: str, fields: list[str] | None = None) -> dict[str, Any]:
+    """One task: metadata; pass fields=[description, meta] for the prose.
+
+    The default answer is the decision set — id, type, title, status, priority
+    and the planning keys — plus ``has`` flags that say whether a description
+    or acceptance criteria exist at all. The text itself is a ``fields=``
+    request or the ``task://{id}`` resource: a 5 KB body in every read is the
+    cost this split exists to avoid.
+    """
+
+    async with session_scope() as session:
+        item = await get_item(session, item_id)
+        if item is None:
+            raise ValueError(f"work item '{item_id}' not found")
+        names = _check_fields(fields) or TASK_FIELDS
+        data: dict[str, Any] = {}
+        for name in names:
+            value = _item_value(item, name)
+            if value is not None and value != {}:
+                data[name] = value
+        if not fields:
+            data["has"] = {
+                "description": bool(item.description),
+                "acceptance_criteria": bool(item.acceptance_criteria),
+            }
+            data["links"] = {
+                "doc": f"task://{item.id}",
+                "context": f"task://{item.id}/context",
+            }
+        return data
 
 
 async def get_next_item(
@@ -548,11 +605,13 @@ async def get_workflow(item_id: str, role: str = "agent") -> dict[str, Any]:
 
 
 async def list_projects(full: bool = False) -> dict[str, Any]:
-    """Return the project map: ``{projects, count}``.
+    """Registry map: slugs and counters. Prefer find_project for one project.
 
-    The default entry is ``{slug, name, by_status}`` with empty counters
-    dropped: a hundred checkouts otherwise cost ~15 KB of absolute paths nobody
-    reads. ``full=true`` adds ``root_path`` back for registry maintenance.
+    The default entry is ``{slug, by_status}`` — a hundred checkouts otherwise
+    cost ~15 KB of names and absolute paths nobody reads. ``full=true`` is the
+    registry view: ``name``, ``root_path`` and the requirement counter. To find
+    *one* project use :func:`find_project`: a lookup costs a line, the map
+    costs a page.
     """
 
     async with session_scope() as session:
@@ -580,7 +639,7 @@ async def list_projects(full: bool = False) -> dict[str, Any]:
                 )
             ).scalar_one()
             by_status = {status.value: count for status, count in rows}
-            entry: dict[str, Any] = {"slug": project.slug, "name": project.name}
+            entry: dict[str, Any] = {"slug": project.slug}
             counters = (
                 by_status if full else {name: count for name, count in by_status.items() if count}
             )
@@ -589,9 +648,63 @@ async def list_projects(full: bool = False) -> dict[str, Any]:
             if requirements or full:
                 entry["requirements"] = int(requirements)
             if full:
+                entry["name"] = project.name
                 entry["root_path"] = project.root_path
             result.append(entry)
         return {"projects": result, "count": len(result)}
+
+
+async def find_project(query: str, limit: int = FIND_PROJECT_LIMIT) -> dict[str, Any]:
+    """Resolve a project by name, slug or path — preferred over listing.
+
+    A shortlist, not the registry: a match carries the slug, the human name and
+    a ``score`` (3 — exact slug or a directory inside the checkout, 2 — exact
+    name, 1 — substring of slug, name or root). No match is an empty answer,
+    not an error.
+
+    Args:
+        query: A slug, a project name, part of either, or a directory inside
+            the checkout.
+        limit: Maximum number of candidates to return.
+
+    Returns:
+        ``{matches: [{slug, name, score}], count}``.
+
+    Raises:
+        ValueError: The query is empty or ``limit`` is below one.
+    """
+
+    needle = query.strip()
+    if not needle:
+        raise ValueError("query must not be empty")
+    if limit < 1:
+        raise ValueError("limit must be >= 1")
+    lowered = needle.lower()
+    async with session_scope() as session:
+        projects = await repo_list_projects(session)
+        by_path = (
+            await find_project_by_path(session, needle) if Path(needle).is_absolute() else None
+        )
+        scored: list[tuple[int, str, Project]] = []
+        for project in projects:
+            slug = project.slug.lower()
+            name = (project.name or "").lower()
+            root = (project.root_path or "").lower()
+            if (by_path is not None and project.id == by_path.id) or slug == lowered:
+                score = 3
+            elif name == lowered:
+                score = 2
+            elif lowered in slug or lowered in name or lowered in root:
+                score = 1
+            else:
+                continue
+            scored.append((score, project.slug, project))
+        scored.sort(key=lambda entry: (-entry[0], entry[1]))
+        matches = [
+            {"slug": project.slug, "name": project.name, "score": score}
+            for score, _slug, project in scored[:limit]
+        ]
+        return {"matches": matches, "count": len(matches)}
 
 
 async def project_status(project_slug: str) -> dict[str, Any]:
@@ -845,7 +958,7 @@ async def search_notes(
     work_item_id: str | None = None,
     limit: int = 10,
 ) -> dict[str, Any]:
-    """Search note content by substring: ``{project, notes, count, truncated}``.
+    """Search note content by substring; snippets, not bodies.
 
     The reply carries short snippets, not note bodies: a query over a real
     ledger otherwise returns tens of kilobytes of prose. The full text of a
@@ -1150,7 +1263,7 @@ async def list_tasks(
     include_requirements: bool = False,
     full: bool = False,
 ) -> dict[str, Any]:
-    """List one page of work items: ``{project, items, count, truncated, next_offset}``.
+    """One page: id, title, status, priority. fields= adds more.
 
     A reply is a page, not the backlog: ``limit`` defaults to 20 and
     ``next_offset`` says where the next page starts. Items carry the fields a
@@ -1228,27 +1341,8 @@ async def project_summary(project_slug: str, top: int = 5) -> dict[str, Any]:
             "project": project.slug,
             "counts": counts,
             "total": sum(counts.values()),
-            "next": (
-                {
-                    "id": upcoming.id,
-                    "title": upcoming.title,
-                    "status": upcoming.status.value,
-                    "priority": upcoming.priority,
-                    "estimate_hours": upcoming.estimate_hours,
-                }
-                if upcoming
-                else None
-            ),
-            "top": [
-                {
-                    "id": item.id,
-                    "title": item.title,
-                    "status": item.status.value,
-                    "priority": item.priority,
-                    "estimate_hours": item.estimate_hours,
-                }
-                for item in leaders
-            ],
+            "next": _queue_row(upcoming) if upcoming else None,
+            "top": [_queue_row(item) for item in leaders],
             "links": {"backlog": f"project://{project.slug}/backlog"},
         }
 

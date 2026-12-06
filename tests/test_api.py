@@ -24,7 +24,7 @@ async def client(monkeypatch, tmp_path: Path) -> AsyncIterator[AsyncClient]:
     await init_db()
     async with session_scope() as session:
         project = await create_project(session, slug="demo", name="Demo", root_path="/tmp/demo")
-        await create_item(session, project_id=project.id, title="First task")
+        await create_item(session, project_id=project.id, title="First task", estimate_hours=2.0)
         await create_item(
             session,
             project_id=project.id,
@@ -98,6 +98,9 @@ async def test_projects_and_items(client: AsyncClient) -> None:
     items = await client.get("/api/projects/demo/items")
     assert items.status_code == 200
     assert len(items.json()) == 2
+    # The dashboard renders these columns, so the REST view keeps them even
+    # though the MCP projection is narrower (id, title, status, priority).
+    assert {"type", "priority", "estimate_hours"} <= set(items.json()[0])
 
 
 async def test_items_filtered_by_status(client: AsyncClient) -> None:

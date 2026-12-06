@@ -14,7 +14,7 @@ uv run taskhub mcp-config   # write .mcp.json for this checkout
 ## Five calls to start
 
 ```text
-list_projects()                                  → pick a project
+find_project(query="<name>")                     → resolve a project (or get_next_item(cwd="."))
 project_audit(root="~/Repositories")             → is anything stale or duplicated?
 get_next_item(project_slug="<slug>")             → highest-priority available item
 change_status(item_id, "in_progress", actor="agent")
@@ -24,16 +24,20 @@ add_note(project_slug="<slug>", content="...", kind="decision")
 When the caller works inside a repository, pass the directory instead of a slug:
 `get_next_item(cwd="/path/to/repo")` resolves the project by its longest
 registered root, so an agent does not need to know slugs at all.
+`list_projects()` is the registry map for "what exists", not a lookup: it
+answers with `{slug, by_status}` and carries no names and no paths.
 
 ## Tools
 
 | Tool | Arguments | Returns |
 |---|---|---|
-| `list_projects` | `full?` | `{projects: [{slug, name, by_status}], count}` (archived and the `portfolio` pseudo-project hidden; `full=true` adds `root_path`) |
-| `project_summary` | `project_slug`, `top?` | ~1 KB: per-status counters, the queue leaders, the next item |
-| `list_tasks` | `project_slug`, `status?`, `limit?`, `offset?`, `fields?`, `include_meta?`, `include_requirements?`, `full?` | one page: `{project, items, count, offset, next_offset, truncated}` |
+| `find_project` | `query`, `limit?` | `{matches: [{slug, name, score}], count}` — resolve a project by slug, human name or a directory inside the checkout; no match is an empty list, not an error |
+| `list_projects` | `full?` | `{projects: [{slug, by_status}], count}` (archived and the `portfolio` pseudo-project hidden) — a discovery map; `full=true` adds `name`, `root_path` and `requirements` |
+| `project_summary` | `project_slug`, `top?` | ~1.3 KB: per-status counters, the queue leaders (`id, title, status, priority`), the next item |
+| `list_tasks` | `project_slug`, `status?`, `limit?`, `offset?`, `fields?`, `include_meta?`, `include_requirements?`, `full?` | one page: `{project, items, count, offset, next_offset, truncated}`; an item is `id, title, status, priority` unless `fields` widens it |
+| `get_task` | `item_id`, `fields?` | metadata (`id, type, title, status, priority`, the planning keys) + `has{description, acceptance_criteria}` + `links`; the prose arrives only with `fields=[description, acceptance_criteria, meta, ...]` |
 | `get_next_item` | `project_slug?`, `cwd?`, `required_skill?` | `{item, project}` or `{item: null, reason}` |
-| `get_context` | `item_id`, `note_limit?` | item, parent, children, blockers, note snippets, resource links |
+| `get_context` | `item_id`, `note_limit?` | item, parent, children, blockers, note snippets, one `links` block |
 | `update_task` | `item_id`, `title?`, `description?`, `priority?`, `estimate_hours?`, `due_at?`, `required_skill?`, `acceptance_criteria?`, `meta?`, `order_index?` | ack `{id, status, changed: [...]}`; `order_index` moves it inside its priority band |
 | `link_tasks` | `from_id`, `to_id`, `type?` (`blocked_by` \| `blocks` \| `relates`) | manual edge (`source=manual`, survives re-import); `created=false` when it already existed |
 | `change_status` | `item_id`, `status`, `actor?`, `note?` | `{item_id, from_status, to_status, note_id}`; writes an audit note |
@@ -136,16 +140,20 @@ implemented is a defect, not a promotion.
 ## Payload budget
 
 Every byte a tool returns is billed to the caller, so the server sends the data
-**once**, compactly, and pages the long lists. Measured on a 253-item project:
+**once**, compactly, pages the long lists and **projects the fields**. Measured
+on this machine's database (61 projects, 233 visible items in the largest
+project):
 
-| Call | Before | After |
+| Call | Before | Now |
 |---|---|---|
-| `list_tasks` (default page) | ~190 KB of two copies | **4.7 KB** |
-| `list_tasks(limit=100)` | 190 KB | **22 KB** |
-| `project_summary` | — (needed `project_status`, 2.1 KB + EVM) | **1.2 KB** |
-| `list_projects` (100 projects) | 23 KB | **5.4 KB** |
+| `tools/list` (51 tools, charged to every session) | 20.4 KB | **16.1 KB** |
+| `list_projects` (61 projects) | 5.4 KB | **4.0 KB** |
+| finding one project by name | 5.4 KB — the whole map | **78 B** (`find_project`) |
+| `list_tasks`, page of 20 | 5.0 KB | **3.9 KB** |
+| `list_tasks(limit=100)` | 24.5 KB | **18.9 KB** |
+| `get_task` (one item) | a whole page (3.9 KB) | **414 B** |
+| `project_summary` | 2.1 KB + EVM | **1.3 KB** |
 | `search_notes` (one query) | 59 KB | **4.2 KB** |
-| `tools/list` (charged to every session) | 30.3 KB | **19.9 KB** |
 
 The rules behind the numbers:
 
@@ -153,11 +161,24 @@ The rules behind the numbers:
   `\uXXXX` escapes (Cyrillic stays UTF-8), no `null`/empty keys.
 - `structuredContent` is **off** by default; `TASKHUB_MCP_STRUCTURED=1` adds it
   for programmatic clients (then the data is sent twice again — opt in knowingly).
-- `list_tasks` is a page: `limit=20` by default, `next_offset`/`truncated` walk
-  the queue, and the projection is `id, type, title, status, priority,
-  order_index, estimate_hours`. `fields`, `include_meta` and `full=true` widen it.
+- **A read answers the question, not the object.** `list_tasks` carries
+  `id, title, status, priority`; `get_task` carries the metadata plus
+  `has{description, acceptance_criteria}`; `get_context` carries orientation.
+  Description, acceptance criteria, `meta`, `external_ref`, timestamps and
+  `estimate_hours` come back only when they are named:
+  `get_task(fields=[...])`, `list_tasks(fields=[...], include_meta=true)`.
+  `full=true` exists for old clients, not as the default habit.
+- `list_projects` is a discovery map (`{slug, by_status}`); one project is found
+  with `find_project(query)`, which accepts a slug, a human name, part of either
+  or a directory inside the checkout.
 - Write tools answer with an ack (`{id, status, changed}`), never the whole item.
-- Notes travel as ~160-character snippets; bodies are read from a resource.
+- Notes travel as ~160-character snippets (280 in `get_context`); bodies are read
+  from `project://{slug}/notes`.
+- A published tool description is **one line, no markup**
+  (`reply.publish_description`), and the input schema carries no pydantic
+  `title` keys and no `anyOf: [X, null]` unions (`reply.strip_titles`,
+  `reply.squash_nullable`) — those two cost ~6 KB of every session's
+  `tools/list` and told the model nothing.
 - `tests/test_mcp_payload.py` holds the budgets: a regression fails the suite.
 
 ## Order and manual edges
@@ -189,7 +210,7 @@ same filters, so a script can ask the same questions as an agent:
 | `project://{slug}/notes` | recent notes |
 | `project://{slug}/specs` | documents |
 | `project://{slug}/claims` | active claim leases |
-| `task://{id}` | one task as a document |
+| `task://{id}` | one task as a document — the prose that `get_task` deliberately leaves out |
 | `task://{id}/context` | task with relations and recent notes |
 
 ## Requirements are reference nodes
@@ -221,3 +242,7 @@ is a graph node, not work:
    root is reported as `detached`, not as "no work".
 6. **Ask before leaving a trace.** Notes and decisions are cheap; rewriting
    work items is not.
+7. **Read the minimum, ask for the rest.** A read answers the question, not the
+   object: the prose and the `meta` blob are one `fields=[...]` away, and one
+   project is resolved with `find_project(query)` instead of downloading the
+   registry map.
