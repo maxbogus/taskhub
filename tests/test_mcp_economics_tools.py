@@ -17,6 +17,7 @@ from taskhub.api.main import app
 from taskhub.db import dispose_engine, init_db, session_scope
 from taskhub.mcp import server
 from taskhub.repo.projects import create_project
+from tests.mcp_helpers import tool_data
 
 
 @pytest.fixture
@@ -38,16 +39,19 @@ async def client(tmp_path: Path) -> AsyncClient:
 
 
 async def _call(tool: str, arguments: dict[str, Any]) -> Any:
-    """Call an MCP tool and return its structured result."""
+    """Call an MCP tool and return its payload."""
     result = await server.mcp.call_tool(tool, arguments)
-    return result[1] if isinstance(result, tuple) else result
+    return tool_data(result)
 
 
 async def _call_list(tool: str, arguments: dict[str, Any]) -> list[Any]:
-    """Call an MCP tool that returns a list and unwrap it."""
+    """Call a list-returning MCP tool and unwrap its envelope."""
     payload = await _call(tool, arguments)
-    if isinstance(payload, dict) and "result" in payload:
-        return list(payload["result"])
+    if isinstance(payload, dict):
+        for key in ("notes", "items", "prices", "projects", "result"):
+            if isinstance(payload.get(key), list):
+                return list(payload[key])
+        return list(payload)
     return list(payload)
 
 
@@ -92,7 +96,7 @@ async def test_set_project_economics_tool_writes_audit_note(
     )
 
     notes = await _call_list("search_notes", {"project_slug": "demo", "query": "economics"})
-    assert any("economics" in note["content"] for note in notes)
+    assert any("economics" in note["snippet"] for note in notes)
 
 
 async def test_set_model_price_tool_writes_and_lists(client: AsyncClient) -> None:

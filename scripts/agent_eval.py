@@ -165,12 +165,16 @@ async def run_tool(name: str, arguments: dict[str, Any]) -> str:
     Returns:
         The tool output as text (the error message on failure).
     """
+    from mcp.types import CallToolResult
+
     from taskhub.mcp import server
 
     try:
         result = await server.mcp.call_tool(name, arguments)
     except Exception as exc:
         return f"ERROR: {exc}"
+    if isinstance(result, CallToolResult):
+        return "".join(block.text for block in result.content if getattr(block, "text", None))
     payload = result[1] if isinstance(result, tuple) else result
     if isinstance(payload, dict) and "result" in payload:
         payload = payload["result"]

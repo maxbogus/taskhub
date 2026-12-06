@@ -23,6 +23,7 @@ from taskhub.mcp import server, tools
 from taskhub.models import Dependency, WorkItem, WorkStatus
 from taskhub.repo.projects import create_project, get_project_by_slug
 from taskhub.repo.work_items import create_item
+from tests.mcp_helpers import tool_data
 
 
 @pytest_asyncio.fixture
@@ -47,7 +48,7 @@ async def project(tmp_path: Path, monkeypatch) -> AsyncIterator[str]:
 
 async def _call(tool: str, arguments: dict[str, Any]) -> Any:
     result = await server.mcp.call_tool(tool, arguments)
-    return result[1] if isinstance(result, tuple) else result
+    return tool_data(result)
 
 
 async def _task(title: str, *, priority: int = 0, order_index: float = 1000.0) -> str:
@@ -80,7 +81,7 @@ async def test_update_task_moves_item_inside_its_priority_band(project: str) -> 
 
     payload = await _call("update_task", {"item_id": newer, "order_index": 10.0})
 
-    assert payload["order_index"] == 10.0
+    assert payload["changed"] == ["order_index"]
     assert await _next_id() == newer
     async with session_scope() as session:
         stored = await session.get(WorkItem, newer)

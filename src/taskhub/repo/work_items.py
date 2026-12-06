@@ -68,6 +68,7 @@ async def list_items(
     *,
     status: WorkStatus | None = None,
     limit: int = 100,
+    offset: int = 0,
     include_requirements: bool = False,
 ) -> list[WorkItem]:
     stmt = select(WorkItem).where(WorkItem.project_id == project_id, WorkItem.archived_at.is_(None))
@@ -75,11 +76,15 @@ async def list_items(
         stmt = stmt.where(WorkItem.type != WorkItemType.requirement)
     if status is not None:
         stmt = stmt.where(WorkItem.status == status)
-    stmt = stmt.order_by(
-        WorkItem.priority.asc(),
-        WorkItem.order_index.asc(),
-        WorkItem.created_at.asc(),
-    ).limit(limit)
+    stmt = (
+        stmt.order_by(
+            WorkItem.priority.asc(),
+            WorkItem.order_index.asc(),
+            WorkItem.created_at.asc(),
+        )
+        .offset(offset)
+        .limit(limit)
+    )
     return list((await session.execute(stmt)).scalars().all())
 
 

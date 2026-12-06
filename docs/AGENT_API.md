@@ -29,14 +29,16 @@ registered root, so an agent does not need to know slugs at all.
 
 | Tool | Arguments | Returns |
 |---|---|---|
-| `list_projects` | — | `[{slug, name, root_path, ...}]` (archived and the `portfolio` pseudo-project are hidden) |
+| `list_projects` | `full?` | `{projects: [{slug, name, by_status}], count}` (archived and the `portfolio` pseudo-project hidden; `full=true` adds `root_path`) |
+| `project_summary` | `project_slug`, `top?` | ~1 KB: per-status counters, the queue leaders, the next item |
+| `list_tasks` | `project_slug`, `status?`, `limit?`, `offset?`, `fields?`, `include_meta?`, `include_requirements?`, `full?` | one page: `{project, items, count, offset, next_offset, truncated}` |
 | `get_next_item` | `project_slug?`, `cwd?`, `required_skill?` | `{item, project}` or `{item: null, reason}` |
-| `get_context` | `item_id`, `note_limit?` | item, parent, children, blockers, last notes, resource links |
-| `update_task` | `item_id`, `title?`, `description?`, `priority?`, `estimate_hours?`, `due_at?`, `required_skill?`, `acceptance_criteria?`, `meta?`, `order_index?` | updated item; `order_index` moves it inside its priority band |
+| `get_context` | `item_id`, `note_limit?` | item, parent, children, blockers, note snippets, resource links |
+| `update_task` | `item_id`, `title?`, `description?`, `priority?`, `estimate_hours?`, `due_at?`, `required_skill?`, `acceptance_criteria?`, `meta?`, `order_index?` | ack `{id, status, changed: [...]}`; `order_index` moves it inside its priority band |
 | `link_tasks` | `from_id`, `to_id`, `type?` (`blocked_by` \| `blocks` \| `relates`) | manual edge (`source=manual`, survives re-import); `created=false` when it already existed |
-| `change_status` | `item_id`, `status`, `actor?`, `note?` | updated item; writes an audit note |
-| `add_note` | `project_slug`, `content`, `work_item_id?`, `kind?` | note (`attempt`, `blocker`, `insight`, `comment`, `decision`, `handoff`, `ledger`) |
-| `search_notes` | `project_slug`, `query`, `kind?` | matching notes (FTS5 index when available) |
+| `change_status` | `item_id`, `status`, `actor?`, `note?` | `{item_id, from_status, to_status, note_id}`; writes an audit note |
+| `add_note` | `project_slug`, `content`, `work_item_id?`, `kind?` | note ack (`note_id`, `kind`, `snippet`, `created_at`) |
+| `search_notes` | `project_slug`, `query`, `kind?`, `limit?` | `{project, notes: [{note_id, kind, snippet}], count, truncated}` (FTS5 index when available) |
 | `sync_projects` | `root?`, `max_depth?`, `dry_run?`, `archive_duplicates?`, `moves?` | registry report |
 | `project_audit` | `root?`, `max_depth?` | stale roots, duplicates, uncovered directories, orphaned work |
 | `move_project` | `slug`, `root`, `dry_run?` | re-pointed project (work items stay) |
@@ -131,6 +133,33 @@ Until the tools exist, the executable cases are expected failures recorded
 as `xfail(strict=True)`: a case that starts passing before its tool is
 implemented is a defect, not a promotion.
 
+## Payload budget
+
+Every byte a tool returns is billed to the caller, so the server sends the data
+**once**, compactly, and pages the long lists. Measured on a 253-item project:
+
+| Call | Before | After |
+|---|---|---|
+| `list_tasks` (default page) | ~190 KB of two copies | **4.7 KB** |
+| `list_tasks(limit=100)` | 190 KB | **22 KB** |
+| `project_summary` | — (needed `project_status`, 2.1 KB + EVM) | **1.2 KB** |
+| `list_projects` (100 projects) | 23 KB | **5.4 KB** |
+| `search_notes` (one query) | 59 KB | **4.2 KB** |
+| `tools/list` (charged to every session) | 30.3 KB | **19.9 KB** |
+
+The rules behind the numbers:
+
+- `content` carries one compact JSON line: no `indent=2`, no per-item blocks, no
+  `\uXXXX` escapes (Cyrillic stays UTF-8), no `null`/empty keys.
+- `structuredContent` is **off** by default; `TASKHUB_MCP_STRUCTURED=1` adds it
+  for programmatic clients (then the data is sent twice again — opt in knowingly).
+- `list_tasks` is a page: `limit=20` by default, `next_offset`/`truncated` walk
+  the queue, and the projection is `id, type, title, status, priority,
+  order_index, estimate_hours`. `fields`, `include_meta` and `full=true` widen it.
+- Write tools answer with an ack (`{id, status, changed}`), never the whole item.
+- Notes travel as ~160-character snippets; bodies are read from a resource.
+- `tests/test_mcp_payload.py` holds the budgets: a regression fails the suite.
+
 ## Order and manual edges
 
 `get_next_item` sorts by `priority`, then `order_index`, then `created_at`.
@@ -149,7 +178,7 @@ same filters, so a script can ask the same questions as an agent:
 | Endpoint | Query | Content |
 |---|---|---|
 | `GET /api/projects` | — | per-status counters (requirements excluded) |
-| `GET /api/projects/{slug}/items` | `status`, `limit`, `include_requirements` | work items; requirements hidden unless `include_requirements=true` |
+| `GET /api/projects/{slug}/items` | `status`, `limit`, `offset`, `include_requirements` | one page of work items (plain list, default page 20); requirements hidden unless `include_requirements=true` |
 | `GET /api/projects/{slug}/status` | — | EVM, forecast and health snapshot |
 
 ## Resources

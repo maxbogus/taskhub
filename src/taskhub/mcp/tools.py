@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from datetime import datetime
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -149,29 +151,129 @@ def _ref(item: WorkItem | None) -> dict[str, Any] | None:
     return {"id": item.id, "title": item.title, "status": item.status.value}
 
 
-def serialize_item(item: WorkItem, *, compact: bool = True) -> dict[str, Any]:
-    """Serialise an item using a compact shape by default."""
+#: Every field ``serialize_item`` can project.
+ITEM_FIELDS: tuple[str, ...] = (
+    "id",
+    "type",
+    "title",
+    "status",
+    "priority",
+    "order_index",
+    "estimate_hours",
+    "due_at",
+    "required_skill",
+    "external_ref",
+    "external_id",
+    "parent_id",
+    "created_at",
+    "done_at",
+    "project_id",
+    "meta",
+    "description",
+    "acceptance_criteria",
+)
 
-    data: dict[str, Any] = {
-        "id": item.id,
-        "project_id": item.project_id,
-        "type": item.type.value,
-        "title": item.title,
-        "status": item.status.value,
-        "priority": item.priority,
-        "order_index": item.order_index,
-        "estimate_hours": item.estimate_hours,
-        "due_at": item.due_at.isoformat() if item.due_at else None,
-        "required_skill": item.required_skill,
-        "external_ref": item.external_ref,
-        "parent_id": item.parent_id,
-        "meta": item.meta or {},
-        "created_at": item.created_at.isoformat() if item.created_at else None,
-        "done_at": item.done_at.isoformat() if item.done_at else None,
-    }
-    if not compact:
-        data["description"] = item.description
-        data["acceptance_criteria"] = item.acceptance_criteria
+#: What a queue view needs: identity, ordering keys and effort.
+LISTED_FIELDS: tuple[str, ...] = (
+    "id",
+    "type",
+    "title",
+    "status",
+    "priority",
+    "order_index",
+    "estimate_hours",
+)
+
+
+def _item_value(item: WorkItem, name: str) -> Any:
+    """Read one projectable field in a JSON-ready form."""
+
+    if name == "external_id":
+        return (item.meta or {}).get("external_id")
+    if name == "meta":
+        return item.meta or None
+    value = getattr(item, name)
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return value
+
+
+def _check_fields(fields: Sequence[str] | None) -> tuple[str, ...] | None:
+    """Validate a projection request; ``id`` is always included."""
+
+    if not fields:
+        return None
+    unknown = [name for name in fields if name not in ITEM_FIELDS]
+    if unknown:
+        allowed = ", ".join(ITEM_FIELDS)
+        raise ValueError(f"unknown field(s): {', '.join(unknown)} (allowed: {allowed})")
+    return ("id", *(name for name in fields if name != "id"))
+
+
+def serialize_item(
+    item: WorkItem,
+    *,
+    fields: Sequence[str] | None = None,
+    include_meta: bool = False,
+    full: bool = False,
+) -> dict[str, Any]:
+    """Serialise an item for an MCP reply.
+
+    Three shapes, by increasing cost:
+
+    * default — the projection a queue needs (``LISTED_FIELDS``), no ``None``
+      keys, no ``meta``;
+    * ``fields`` / ``include_meta`` — the same projection widened on request;
+    * ``full`` — the pre-projection shape (every key, nulls kept, description
+      and the whole ``meta``), kept so existing clients keep working.
+
+    Args:
+        item: The work item to serialise.
+        fields: Allowlisted field names; ``id`` is always included.
+        include_meta: Add the ``meta`` blob to the projection.
+        full: Return the legacy complete shape.
+
+    Returns:
+        A JSON-ready mapping.
+
+    Raises:
+        ValueError: If ``fields`` names an unknown field.
+    """
+
+    if full:
+        return {
+            "id": item.id,
+            "project_id": item.project_id,
+            "type": item.type.value,
+            "title": item.title,
+            "status": item.status.value,
+            "priority": item.priority,
+            "order_index": item.order_index,
+            "estimate_hours": item.estimate_hours,
+            "due_at": item.due_at.isoformat() if item.due_at else None,
+            "required_skill": item.required_skill,
+            "external_ref": item.external_ref,
+            "external_id": (item.meta or {}).get("external_id"),
+            "parent_id": item.parent_id,
+            "meta": item.meta or {},
+            "created_at": item.created_at.isoformat() if item.created_at else None,
+            "done_at": item.done_at.isoformat() if item.done_at else None,
+            "description": item.description,
+            "acceptance_criteria": item.acceptance_criteria,
+        }
+    names = _check_fields(fields) or LISTED_FIELDS
+    data: dict[str, Any] = {}
+    for name in names:
+        value = _item_value(item, name)
+        if value is None or value == {} or value == []:
+            continue
+        data[name] = value
+    if include_meta and "meta" not in data:
+        meta = _item_value(item, "meta")
+        if meta:
+            data["meta"] = meta
     return data
 
 
@@ -207,7 +309,8 @@ async def create_task(
             external_ref=external_ref,
         )
         await session.commit()
-        return serialize_item(item, compact=False)
+        # An ack, not the item: the caller already knows what it asked for.
+        return {"id": item.id, "status": item.status.value, "created": True}
 
 
 async def get_context(item_id: str, note_limit: int = 5) -> dict[str, Any]:
@@ -250,10 +353,13 @@ async def get_context(item_id: str, note_limit: int = 5) -> dict[str, Any]:
             "blocking": blockers,
             "last_notes": [
                 {
+                    "note_id": note.id,
                     "kind": note.kind.value,
-                    "content": note.content[:500],
+                    "snippet": snippet(note.content, CONTEXT_SNIPPET_CHARS),
                     "author": note.author,
                     "created_at": note.created_at.isoformat(),
+                    "truncated": len(note.content) > CONTEXT_SNIPPET_CHARS,
+                    "links": {"full": f"task://{item.id}"},
                 }
                 for note in notes
             ],
@@ -309,30 +415,41 @@ async def update_task(
         item = await get_item(session, item_id)
         if item is None:
             raise ValueError(f"work item '{item_id}' not found")
+        changed: list[str] = []
         if title is not None:
             item.title = title
+            changed.append("title")
         if description is not None:
             item.description = description
+            changed.append("description")
         if priority is not None:
             item.priority = priority
+            changed.append("priority")
         if estimate_hours is not None:
             item.estimate_hours = estimate_hours
+            changed.append("estimate_hours")
         if due_at is not None:
             item.due_at = _parse_dt(due_at)
+            changed.append("due_at")
         if required_skill is not None:
             item.required_skill = required_skill
+            changed.append("required_skill")
         if acceptance_criteria is not None:
             item.acceptance_criteria = acceptance_criteria
+            changed.append("acceptance_criteria")
         if meta is not None:
             merged = dict(item.meta or {})
             merged.update(meta)
             item.meta = merged
+            changed.append("meta")
         if order_index is not None:
             if not math.isfinite(order_index):
                 raise ValueError("order_index must be a finite number")
             item.order_index = order_index
+            changed.append("order_index")
         await session.commit()
-        return serialize_item(item, compact=False)
+        # An ack, not the item: echoing it back would cost ~2 KB per edit.
+        return {"id": item.id, "status": item.status.value, "changed": changed}
 
 
 def _serialize_dependency(dependency: Dependency, *, created: bool) -> dict[str, Any]:
@@ -356,22 +473,9 @@ async def link_tasks(
     """Create a manual dependency edge between two work items.
 
     For ``blocked_by`` the meaning reads "``to_id`` is blocked by ``from_id``";
-    ``blocks`` says the same thing from the other side; ``relates`` only links.
-    The edge is marked ``manual``, so the backlog importer never reconciles it
-    away — this is the supported way to repair a plan's graph by hand.
-
-    Args:
-        from_id: Id of the blocker (or the source of a ``relates`` edge).
-        to_id: Id of the blocked item (or the target of a ``relates`` edge).
-        type: One of ``blocked_by``, ``blocks``, ``relates``.
-
-    Returns:
-        The edge with a ``created`` flag: repeating the same edge returns the
-        existing row instead of failing on the unique constraint.
-
-    Raises:
-        ValueError: If an item is missing, the type is unknown, or the edge
-            would point at itself.
+    ``blocks`` says the same from the other side; ``relates`` only links. The
+    edge is marked ``manual``, so a re-import never reconciles it away, and
+    repeating it returns the existing row with ``created=false``.
     """
 
     async with session_scope() as session:
@@ -443,8 +547,13 @@ async def get_workflow(item_id: str, role: str = "agent") -> dict[str, Any]:
             raise ValueError(str(exc)) from exc
 
 
-async def list_projects() -> list[dict[str, Any]]:
-    """Return the global project map with per-status counters."""
+async def list_projects(full: bool = False) -> dict[str, Any]:
+    """Return the project map: ``{projects, count}``.
+
+    The default entry is ``{slug, name, by_status}`` with empty counters
+    dropped: a hundred checkouts otherwise cost ~15 KB of absolute paths nobody
+    reads. ``full=true`` adds ``root_path`` back for registry maintenance.
+    """
 
     async with session_scope() as session:
         projects = await repo_list_projects(session)
@@ -470,16 +579,19 @@ async def list_projects() -> list[dict[str, Any]]:
                     )
                 )
             ).scalar_one()
-            result.append(
-                {
-                    "slug": project.slug,
-                    "name": project.name,
-                    "root_path": project.root_path,
-                    "by_status": {status.value: count for status, count in rows},
-                    "requirements": int(requirements),
-                }
+            by_status = {status.value: count for status, count in rows}
+            entry: dict[str, Any] = {"slug": project.slug, "name": project.name}
+            counters = (
+                by_status if full else {name: count for name, count in by_status.items() if count}
             )
-        return result
+            if counters:
+                entry["by_status"] = counters
+            if requirements or full:
+                entry["requirements"] = int(requirements)
+            if full:
+                entry["root_path"] = project.root_path
+            result.append(entry)
+        return {"projects": result, "count": len(result)}
 
 
 async def project_status(project_slug: str) -> dict[str, Any]:
@@ -649,19 +761,48 @@ async def metrics_report(
         )
 
 
-def _serialize_note(note: Note) -> dict[str, Any]:
-    """Serialise a note for MCP responses."""
+#: Characters of a note body a list reply carries; the body lives in a resource.
+SNIPPET_CHARS = 160
+CONTEXT_SNIPPET_CHARS = 280
 
-    return {
-        "id": note.id,
-        "project_id": note.project_id,
-        "work_item_id": note.work_item_id,
+
+def snippet(text: str, max_chars: int = SNIPPET_CHARS) -> str:
+    """Collapse a note body to one short line, marking the cut with an ellipsis.
+
+    Args:
+        text: The raw body.
+        max_chars: Maximum length of the returned line.
+
+    Returns:
+        A single-line excerpt no longer than ``max_chars``.
+    """
+
+    flat = " ".join(text.split())
+    if len(flat) <= max_chars:
+        return flat
+    return flat[: max_chars - 1].rstrip() + "…"
+
+
+def _serialize_note(note: Note) -> dict[str, Any]:
+    """Serialise a note hit as a snippet, not as its body.
+
+    A search over a real ledger returns megabytes of decisions; the caller only
+    needs to recognise the hit and then read the full text from
+    ``project://<slug>/notes``.
+    """
+
+    flat = " ".join(note.content.split())
+    data: dict[str, Any] = {
+        "note_id": note.id,
         "kind": note.kind.value,
-        "content": note.content,
-        "author": note.author,
-        "meta": note.meta or {},
+        "snippet": snippet(note.content),
         "created_at": note.created_at.isoformat(),
     }
+    if note.work_item_id:
+        data["work_item_id"] = note.work_item_id
+    if len(flat) > SNIPPET_CHARS:
+        data["truncated"] = True
+    return data
 
 
 async def add_note(
@@ -702,9 +843,14 @@ async def search_notes(
     query: str,
     kind: str | None = None,
     work_item_id: str | None = None,
-    limit: int = 20,
-) -> list[dict[str, Any]]:
-    """Search note content by substring within a project."""
+    limit: int = 10,
+) -> dict[str, Any]:
+    """Search note content by substring: ``{project, notes, count, truncated}``.
+
+    The reply carries short snippets, not note bodies: a query over a real
+    ledger otherwise returns tens of kilobytes of prose. The full text of a
+    project's notebook is the ``project://<slug>/notes`` resource.
+    """
 
     note_kind: NoteKind | None = None
     if kind:
@@ -712,6 +858,8 @@ async def search_notes(
             note_kind = NoteKind(kind)
         except ValueError as exc:
             raise ValueError(f"unknown note kind: {kind}") from exc
+    if limit < 1:
+        raise ValueError("limit must be >= 1")
     async with session_scope() as session:
         project = await get_project_by_slug(session, project_slug)
         if project is None:
@@ -722,9 +870,16 @@ async def search_notes(
             query,
             work_item_id=work_item_id,
             kind=note_kind,
-            limit=limit,
+            limit=limit + 1,
         )
-        return [_serialize_note(note) for note in notes]
+        truncated = len(notes) > limit
+        return {
+            "project": project.slug,
+            "notes": [_serialize_note(note) for note in notes[:limit]],
+            "count": min(len(notes), limit),
+            "truncated": truncated,
+            "links": {"notebook": f"project://{project.slug}/notes"},
+        }
 
 
 def _doc_type(value: str) -> DocType:
@@ -851,7 +1006,7 @@ async def apply_template(
             variables=variables,
         )
         await session.commit()
-        return serialize_item(item, compact=False)
+        return {"id": item.id, "status": item.status.value, "created": True, "title": item.title}
 
 
 async def import_templates(
@@ -988,13 +1143,19 @@ async def list_claims(project_slug: str | None = None) -> list[dict[str, Any]]:
 async def list_tasks(
     project_slug: str,
     status: str | None = None,
-    limit: int = 100,
+    limit: int = 20,
+    offset: int = 0,
+    fields: list[str] | None = None,
+    include_meta: bool = False,
     include_requirements: bool = False,
-) -> list[dict[str, Any]]:
-    """List work items for a project, optionally filtered by status.
+    full: bool = False,
+) -> dict[str, Any]:
+    """List one page of work items: ``{project, items, count, truncated, next_offset}``.
 
-    Requirements are reference nodes, so they are hidden unless
-    ``include_requirements`` is set.
+    A reply is a page, not the backlog: ``limit`` defaults to 20 and
+    ``next_offset`` says where the next page starts. Items carry the fields a
+    queue needs; ``fields``, ``include_meta`` and ``full`` widen the shape.
+    Requirements are hidden unless ``include_requirements`` is set.
     """
 
     status_enum: WorkStatus | None = None
@@ -1003,18 +1164,93 @@ async def list_tasks(
             status_enum = WorkStatus(status)
         except ValueError as exc:
             raise ValueError(f"unknown status: {status}") from exc
+    if limit < 1:
+        raise ValueError("limit must be >= 1")
+    if offset < 0:
+        raise ValueError("offset must be >= 0")
+    _check_fields(fields)
     async with session_scope() as session:
         project = await get_project_by_slug(session, project_slug)
         if project is None:
             raise ValueError(f"project '{project_slug}' not found")
+        # One extra row tells us whether another page exists.
         items = await repo_list_items(
             session,
             project.id,
             status=status_enum,
-            limit=limit,
+            limit=limit + 1,
+            offset=offset,
             include_requirements=include_requirements,
         )
-        return [serialize_item(item) for item in items]
+        truncated = len(items) > limit
+        page = items[:limit]
+        return {
+            "project": project.slug,
+            "items": [
+                serialize_item(item, fields=fields, include_meta=include_meta, full=full)
+                for item in page
+            ],
+            "count": len(page),
+            "offset": offset,
+            "next_offset": offset + len(page) if truncated else None,
+            "truncated": truncated,
+        }
+
+
+async def project_summary(project_slug: str, top: int = 5) -> dict[str, Any]:
+    """One kilobyte of project state: counters, queue leaders, the next item.
+
+    This is the "where are we" call. ``project_status`` stays the EVM view and
+    ``list_tasks`` the paged listing; both cost an order of magnitude more.
+    """
+
+    if top < 0:
+        raise ValueError("top must be >= 0")
+    async with session_scope() as session:
+        project = await get_project_by_slug(session, project_slug)
+        if project is None:
+            raise ValueError(f"project '{project_slug}' not found")
+        rows = (
+            await session.execute(
+                select(WorkItem.status, func.count())
+                .where(
+                    WorkItem.project_id == project.id,
+                    WorkItem.archived_at.is_(None),
+                    WorkItem.type != WorkItemType.requirement,
+                )
+                .group_by(WorkItem.status)
+            )
+        ).all()
+        counts = {status.value: count for status, count in rows}
+        leaders = await repo_list_items(session, project.id, limit=top) if top else []
+        upcoming = await next_item(session, project.id)
+        return {
+            "project": project.slug,
+            "counts": counts,
+            "total": sum(counts.values()),
+            "next": (
+                {
+                    "id": upcoming.id,
+                    "title": upcoming.title,
+                    "status": upcoming.status.value,
+                    "priority": upcoming.priority,
+                    "estimate_hours": upcoming.estimate_hours,
+                }
+                if upcoming
+                else None
+            ),
+            "top": [
+                {
+                    "id": item.id,
+                    "title": item.title,
+                    "status": item.status.value,
+                    "priority": item.priority,
+                    "estimate_hours": item.estimate_hours,
+                }
+                for item in leaders
+            ],
+            "links": {"backlog": f"project://{project.slug}/backlog"},
+        }
 
 
 async def register_projects(

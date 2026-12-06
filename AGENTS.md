@@ -98,6 +98,10 @@ make eval        # MCP tool contract against the real MCP server (needs npm inst
 - `WorkItem.due_at` drives EVM planned value and lead time.
 - Claim = TTL lease; expired claims do not block work.
 - Compact responses by default; full texts via MCP resources.
+- One copy, one line: `content` is compact JSON (`taskhub.mcp.reply.as_result`),
+  `structuredContent` only with `TASKHUB_MCP_STRUCTURED=1`. `list_tasks` is a
+  page (`limit=20`, `next_offset`), write tools answer with an ack, notes travel
+  as snippets. Budgets live in `tests/test_mcp_payload.py`.
 
 ## Agent economics (M11)
 

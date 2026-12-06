@@ -18,6 +18,7 @@ from taskhub.db import dispose_engine, init_db, session_scope
 from taskhub.mcp import server
 from taskhub.repo.projects import create_project
 from taskhub.repo.work_items import create_item
+from tests.mcp_helpers import tool_data
 
 
 def _write(path: Path, text: str = "") -> None:
@@ -41,7 +42,7 @@ async def repositories(tmp_path: Path, monkeypatch) -> AsyncIterator[Path]:
 
 async def _call(tool: str, arguments: dict[str, Any]) -> Any:
     result = await server.mcp.call_tool(tool, arguments)
-    return result[1] if isinstance(result, tuple) else result
+    return tool_data(result)
 
 
 async def test_sync_projects_tool_reports_registered(repositories: Path) -> None:

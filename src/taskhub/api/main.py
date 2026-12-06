@@ -106,9 +106,11 @@ async def healthz() -> dict[str, str]:
 
 @app.get("/api/projects")
 async def api_projects() -> list[dict[str, Any]]:
-    """Projects with per-status counters."""
+    """Projects with per-status counters (``{projects, count}`` over MCP)."""
 
-    return await tools.list_projects()
+    payload = await tools.list_projects()
+    projects: list[dict[str, Any]] = payload["projects"]
+    return projects
 
 
 @app.get("/api/projects/{slug}/status")
@@ -122,20 +124,29 @@ async def api_project_status(slug: str) -> dict[str, Any]:
 async def api_project_items(
     slug: str,
     status: str | None = None,
-    limit: int = 100,
+    limit: int = 20,
+    offset: int = 0,
     include_requirements: bool = False,
 ) -> list[dict[str, Any]]:
-    """Work items for a project, optionally filtered by status.
+    """One page of work items for a project.
 
-    Requirements are reference nodes, so they stay hidden unless
-    ``include_requirements`` is set — the same contract as the MCP tool.
+    The MCP tool answers with ``{items, count, truncated, next_offset}``; the
+    REST endpoint keeps the plain list its callers already parse. Requirements
+    are reference nodes, so they stay hidden unless ``include_requirements``
+    is set — the same contract as the MCP tool.
     """
 
-    return await _guard(
+    page = await _guard(
         tools.list_tasks(
-            slug, status=status, limit=limit, include_requirements=include_requirements
+            slug,
+            status=status,
+            limit=limit,
+            offset=offset,
+            include_requirements=include_requirements,
         )
     )
+    items: list[dict[str, Any]] = page["items"]
+    return items
 
 
 @app.get("/api/projects/{slug}/documents")

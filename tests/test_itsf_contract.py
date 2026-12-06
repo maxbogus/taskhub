@@ -31,6 +31,7 @@ from typing import Any
 import pytest
 
 from taskhub.mcp import server
+from tests.mcp_helpers import tool_data
 
 #: Root of the checkout.
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -271,7 +272,7 @@ async def _call_tool(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
         result = await server.mcp.call_tool(tool, arguments)
     except Exception as exc:
         return {"__error__": str(exc)}
-    payload = result[1] if isinstance(result, tuple) else result
+    payload = tool_data(result)
     if isinstance(payload, dict) and "result" in payload:
         return {"__list__": payload["result"]}
     return payload if isinstance(payload, dict) else {"__value__": payload}
