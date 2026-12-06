@@ -6,8 +6,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-06
+
 ### Added
 
+- **`find_project` — resolve instead of list.** `find_project(query, limit?)`
+  answers `{matches: [{slug, name, score}], count}` for a slug, a human name,
+  part of either, or a directory inside the checkout (exact slug/path 3, exact
+  name 2, substring 1; no match is an empty list). 78 B per match against
+  4.0 KB for the registry map, so an agent no longer downloads every project to
+  find one.
+- **`get_task` — one item, not one page.** `get_task(item_id, fields?)` answers
+  the metadata (`id, type, title, status, priority`, planning keys) plus
+  `has{description, acceptance_criteria}` and a `links` block, 414 B; the prose,
+  the acceptance criteria and the `meta` blob arrive only when named in
+  `fields=[...]`, and the full document stays the `task://{id}` resource.
 - **ITSF tool contract (M-0.2):** `eval/cases/itsf_tool_contract.jsonl` holds
   nine cases for the five ITSF tools (`itsf_list_runs`, `itsf_check_run`,
   `itsf_build_run`, `itsf_export_taskhub`, `itsf_gate_verdict`), and
@@ -47,6 +60,24 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **Reads are minimal by default, extra fields travel on request.**
+  `list_tasks` projects `id, title, status, priority` (5.0 → 3.9 KB per page of
+  20, 24.5 → 18.9 KB at `limit=100`), `list_projects` drops `name`/paths and
+  answers `{slug, by_status}` (5.4 → 4.0 KB for 61 projects; `full=true` stays
+  the registry view), `get_context` carries one `links` block instead of
+  repeating the same URI on every note, and `project_summary` rows are
+  `id, title, status, priority`. Description, acceptance criteria, `meta`,
+  `external_ref`, timestamps and `estimate_hours` come back only when named
+  (`get_task(fields=[...])`, `list_tasks(fields=[...], include_meta=true)`).
+- **The published tool surface lost its markup.** `tools/list` now carries
+  one-line, markup-free descriptions (`reply.publish_description` — no RST
+  backticks, no docstring indentation) and input schemas without pydantic
+  `title` keys or `anyOf: [X, null]` unions (`reply.squash_nullable`):
+  20.4 → 16.1 KB of every session, enforced by `tests/test_mcp_payload.py`.
+  The full docstrings stay in the code and in `docs/AGENT_API.md`.
+- `GET /api/projects/{slug}/items` widens the projection explicitly
+  (`type`, `priority`, `estimate_hours`) so the dashboard keeps its columns
+  while the MCP tool stays narrow.
 - Requirements are excluded from `next_item`/`get_next_item`, `list_tasks`
   (unless `include_requirements=True`), the backlog resource, project status,
   metrics, EVM, economics, RICE, the forecast and portfolio counters; they are
