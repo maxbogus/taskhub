@@ -49,6 +49,12 @@ BUDGET_PROJECTS_BYTES = 5 * 1024
 BUDGET_TASK_BYTES = 1 * 1024
 BUDGET_FIND_BYTES = 512
 BUDGET_TOOLS_BYTES = 17 * 1024
+#: A bulk write answers one short line per item (20 items ≈ 3 KB measured).
+BUDGET_BATCH_BYTES = 6 * 1024
+#: A bulk read carries the full task projection (20 items ≈ 4.8 KB measured).
+BUDGET_BATCH_READ_BYTES = 9 * 1024
+#: A single transition ack plus ``next`` (measured 140 B).
+BUDGET_NEXT_BYTES = 512
 
 #: Default projection of a listed item: what a queue actually needs.
 LISTED_FIELDS = {
@@ -544,3 +550,119 @@ async def test_find_project_unknown_query_is_an_empty_answer(many_projects: None
     payload = tool_data(await _call("find_project", {"query": "нет-такого-проекта"}))
 
     assert payload == {"matches": [], "count": 0}
+
+
+# ---------------------------------------------------------------------------
+# Bulk paths: the same question answered once instead of twenty times.
+# ---------------------------------------------------------------------------
+
+
+async def _page(project: str, limit: int = 20) -> list[dict[str, Any]]:
+    """The first page of a project, read the way a caller reads it."""
+
+    payload = tool_data(await _call("list_tasks", {"project_slug": project, "limit": limit}))
+    return payload["items"]
+
+
+async def test_change_status_ack_names_the_next_steps(big_project: str) -> None:
+    """The ack carries ``next``; a separate ``get_workflow`` call is a wasted turn."""
+
+    target = (await _page(big_project, limit=1))[0]["id"]
+    await _call("update_task", {"item_id": target, "estimate_hours": 2.0})
+
+    result = await _call(
+        "change_status", {"item_id": target, "target_status": "ready", "note": "pick it up"}
+    )
+    payload = tool_data(result)
+
+    assert payload["to_status"] == "ready"
+    assert payload["next"] == ["blocked", "in_progress"]
+    assert tool_bytes(result) <= BUDGET_NEXT_BYTES
+
+
+async def test_bulk_change_status_answers_twenty_items_in_one_reply(
+    big_project: str,
+) -> None:
+    """Twenty moves cost one turn and one small ack list."""
+
+    ids = [item["id"] for item in await _page(big_project, limit=20)]
+
+    result = await _call(
+        "change_status",
+        {
+            "items": [
+                {"item_id": item_id, "status": "ready", "patch": {"estimate_hours": 1.0}}
+                for item_id in ids
+            ]
+        },
+    )
+    payload = tool_data(result)
+
+    assert payload["ok"] == 20
+    assert payload["failed"] == 0
+    assert tool_bytes(result) <= BUDGET_BATCH_BYTES
+    assert len(result.content) == 1
+
+
+async def test_bulk_links_and_updates_stay_small(big_project: str) -> None:
+    """Edges and field updates travel as lists, not as one call per row."""
+
+    ids = [item["id"] for item in await _page(big_project, limit=20)]
+
+    links = await _call(
+        "link_tasks",
+        {"edges": [{"from": ids[index], "to": ids[index + 1]} for index in range(19)]},
+    )
+    updates = await _call(
+        "update_task", {"items": [{"item_id": item_id, "priority": 1} for item_id in ids]}
+    )
+
+    assert tool_data(links)["created"] == 19
+    assert tool_data(updates)["count"] == 20
+    assert tool_data(updates)["failed"] == 0
+    assert tool_bytes(links) <= BUDGET_BATCH_BYTES
+    assert tool_bytes(updates) <= BUDGET_BATCH_BYTES
+
+
+async def test_get_task_batch_answers_many_ids_in_one_page(big_project: str) -> None:
+    """The read counterpart of a bulk write: one call, one compact page."""
+
+    ids = [item["id"] for item in await _page(big_project, limit=20)]
+
+    result = await _call("get_task", {"ids": ids})
+    payload = tool_data(result)
+
+    assert payload["count"] == 20
+    assert payload["missing"] == []
+    assert tool_bytes(result) <= BUDGET_BATCH_READ_BYTES
+
+
+async def test_get_task_batch_resolves_external_ids_and_reports_missing(
+    big_project: str,
+) -> None:
+    """A books-side id resolves; an unknown one is an answer, not an exception."""
+
+    payload = tool_data(await _call("get_task", {"ids": ["TH-003", "nope"]}))
+
+    assert payload["count"] == 1
+    assert payload["items"][0]["external_id"] == "TH-003"
+    assert payload["missing"] == ["nope"]
+
+
+async def test_bulk_notes_answer_with_ids_only(big_project: str) -> None:
+    """Five notes cost one call; the bodies stay in the note store."""
+
+    result = await _call(
+        "add_note",
+        {
+            "project_slug": big_project,
+            "notes": [{"content": f"decision {number}", "kind": "decision"} for number in range(5)]
+            + [{"kind": "decision"}],
+        },
+    )
+    payload = tool_data(result)
+
+    assert payload["count"] == 6
+    assert payload["failed"] == 1
+    assert "content" in payload["notes"][-1]["error"]
+    assert tool_bytes(result) <= BUDGET_BATCH_BYTES

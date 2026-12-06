@@ -35,18 +35,55 @@ answers with `{slug, by_status}` and carries no names and no paths.
 | `list_projects` | `full?` | `{projects: [{slug, by_status}], count}` (archived and the `portfolio` pseudo-project hidden) — a discovery map; `full=true` adds `name`, `root_path` and `requirements` |
 | `project_summary` | `project_slug`, `top?` | ~1.3 KB: per-status counters, the queue leaders (`id, title, status, priority`), the next item |
 | `list_tasks` | `project_slug`, `status?`, `limit?`, `offset?`, `fields?`, `include_meta?`, `include_requirements?`, `full?` | one page: `{project, items, count, offset, next_offset, truncated}`; an item is `id, title, status, priority` unless `fields` widens it |
-| `get_task` | `item_id`, `fields?` | metadata (`id, type, title, status, priority`, the planning keys) + `has{description, acceptance_criteria}` + `links`; the prose arrives only with `fields=[description, acceptance_criteria, meta, ...]` |
+| `get_task` | `item_id?`, `fields?`, `ids?` | metadata (`id, type, title, status, priority`, the planning keys) + `has{description, acceptance_criteria}` + `links`; the prose arrives only with `fields=[description, acceptance_criteria, meta, ...]`. `ids=[...]` answers `{items, missing, count}` for up to 100 references |
 | `get_next_item` | `project_slug?`, `cwd?`, `required_skill?` | `{item, project}` or `{item: null, reason}` |
 | `get_context` | `item_id`, `note_limit?` | item, parent, children, blockers, note snippets, one `links` block |
-| `update_task` | `item_id`, `title?`, `description?`, `priority?`, `estimate_hours?`, `due_at?`, `required_skill?`, `acceptance_criteria?`, `meta?`, `order_index?` | ack `{id, status, changed: [...]}`; `order_index` moves it inside its priority band |
-| `link_tasks` | `from_id`, `to_id`, `type?` (`blocked_by` \| `blocks` \| `relates`) | manual edge (`source=manual`, survives re-import); `created=false` when it already existed |
-| `change_status` | `item_id`, `status`, `actor?`, `note?` | `{item_id, from_status, to_status, note_id}`; writes an audit note |
-| `add_note` | `project_slug`, `content`, `work_item_id?`, `kind?` | note ack (`note_id`, `kind`, `snippet`, `created_at`) |
+| `update_task` | `item_id?`, `title?`, `description?`, `priority?`, `estimate_hours?`, `due_at?`, `required_skill?`, `acceptance_criteria?`, `meta?`, `order_index?`, `items?` | ack `{id, status, changed: [...]}`; `order_index` moves it inside its priority band. `items=[{item_id, ...}]` updates many and answers `{updated, count, failed}` |
+| `link_tasks` | `from_id?`, `to_id?`, `type?` (`blocked_by` \| `blocks` \| `relates`), `edges?` | manual edge (`source=manual`, survives re-import); `created=false` when it already existed. `edges=[{from, to, type?}]` answers `{links, count, created, failed}` |
+| `change_status` | `item_id?`, `target_status?`, `actor?`, `note?`, `items?`, `dry_run?` | `{item_id, from_status, to_status, note_id, next}`; writes an audit note and names the targets the role may reach next. `items=[{item_id, status, note?, patch?}]` answers `{results, ok, failed}`; `patch` sets the gate fields, `dry_run` reports without writing |
+| `add_note` | `project_slug`, `content?`, `work_item_id?`, `kind?`, `notes?` | note ack (`note_id`, `kind`, `snippet`, `created_at`); `notes=[{content, kind?, work_item_id?}]` answers `{notes, count, failed}` |
 | `search_notes` | `project_slug`, `query`, `kind?`, `limit?` | `{project, notes: [{note_id, kind, snippet}], count, truncated}` (FTS5 index when available) |
 | `sync_projects` | `root?`, `max_depth?`, `dry_run?`, `archive_duplicates?`, `moves?` | registry report |
 | `project_audit` | `root?`, `max_depth?` | stale roots, duplicates, uncovered directories, orphaned work |
 | `move_project` | `slug`, `root`, `dry_run?` | re-pointed project (work items stay) |
 | `archive_project` | `slug`, `force?`, `restore?` | soft archive; refuses to hide work items without `force` |
+
+## One call instead of N
+
+An agent pays for a **turn**, not for a byte: every round trip re-sends the
+whole conversation (150–250 k input tokens), while an ack is ~200 B. The bulk
+argument on the five task tools exists for that reason — in the eight TaskHub
+sessions measured on 6 December, 66 of 147 turns did one or two writes each and
+consumed 55 % of the 29.7 M input tokens attributed to TaskHub, while the
+replies themselves were ~300 KB in total.
+
+| Pattern | Before | Now |
+|---|---|---|
+| plan of 69 dependency edges | 69 `link_tasks` | 1 `link_tasks(edges=[...])` |
+| close 20 tasks with a note | 20 `change_status` + 20 `add_note` | 1 `change_status(items=[...], note=...)` |
+| review 20 tasks | 20 `get_task` | 1 `get_task(ids=[...])` |
+| "what can I do now with this task?" | `change_status` + `get_workflow` | 1 `change_status` — the ack carries `next` |
+| `ready` needs an estimate and RICE | `update_task` + `change_status` | 1 `change_status(items=[{..., patch}])` |
+
+Task **creation** is still one `create_task` per row: a plan of thirty tasks is
+an import, and `import_backlog` (or a future bulk create) is the tool for it.
+
+Rules that keep the batch honest:
+
+- **Best effort per item.** Each item runs in its own savepoint: a gate that
+  fails on one row rolls back that row (patch included) and leaves the other
+  rows applied. `atomic=true` is the all-or-nothing variant.
+- **One audit note per batch**, attached to the project, with every result row
+  pointing at it (`note_id`). `note_per_item=true` restores the per-item note.
+  A no-op (`status` already set) is reported but not written into the note.
+- **`dry_run=true`** runs the same transitions and gates without writing, so a
+  plan can be validated before it is applied.
+- **A reference may be a UUID, a books-side id (`PM-A2`) or a path tail.** The
+  resolution order is the M29 contract: exact id, then `meta.external_id`, then
+  the `external_ref` tail; duplicates prefer the live, non-closed, newest row.
+  A lookup that only accepted a UUID cost one turn per human-readable typo.
+- **At most 100 rows per call.** A larger batch is an import, and
+  `import_backlog` is the tool for that.
 
 ## ITSF tools
 
@@ -146,7 +183,7 @@ project):
 
 | Call | Before | Now |
 |---|---|---|
-| `tools/list` (51 tools, charged to every session) | 20.4 KB | **16.1 KB** |
+| `tools/list` (51 tools, charged to every session) | 20.4 KB | **16.4 KB** |
 | `list_projects` (61 projects) | 5.4 KB | **4.0 KB** |
 | finding one project by name | 5.4 KB — the whole map | **78 B** (`find_project`) |
 | `list_tasks`, page of 20 | 5.0 KB | **3.9 KB** |
@@ -154,6 +191,10 @@ project):
 | `get_task` (one item) | a whole page (3.9 KB) | **414 B** |
 | `project_summary` | 2.1 KB + EVM | **1.3 KB** |
 | `search_notes` (one query) | 59 KB | **4.2 KB** |
+| `change_status` (single, with `next`) | ack + `get_workflow` | **140 B** |
+| `change_status(items=20)` | 20 acks + 20 turns | **2.9 KB** |
+| `get_task(ids=20)` | 20 pages, 20 turns | **4.8 KB** |
+| `link_tasks(edges=19)` | 19 acks, 19 turns | **2.6 KB** |
 
 The rules behind the numbers:
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -17,6 +19,105 @@ from taskhub.models import (
     WorkItemType,
     WorkStatus,
 )
+
+#: How many rows one bulk call may touch. A batch larger than this is a plan to
+#: import, not a queue to walk; the cap keeps one call's error list readable.
+MAX_BATCH_ITEMS = 100
+
+#: Fields a patch may name. The same allowlist serves the single ``update_task``
+#: path and every bulk write, so a bulk call can never write a field the single
+#: call refuses.
+PATCHABLE_FIELDS: tuple[str, ...] = (
+    "title",
+    "description",
+    "priority",
+    "estimate_hours",
+    "due_at",
+    "required_skill",
+    "acceptance_criteria",
+    "meta",
+    "order_index",
+)
+
+
+def apply_patch(item: WorkItem, patch: Mapping[str, Any]) -> list[str]:
+    """Apply a validated patch in memory and return the changed field names.
+
+    ``None`` means "not provided" — the same rule the single ``update_task``
+    uses — so a patch cannot erase a description. Unknown field names raise
+    **before** anything mutates: a typo must surface as an error, not as a
+    silent no-op.
+
+    Args:
+        item: The row to mutate (not flushed).
+        patch: Field names mapped to new values.
+
+    Returns:
+        The names of the fields that actually changed.
+
+    Raises:
+        ValueError: If the patch is not a mapping or names an unknown field.
+    """
+
+    if not isinstance(patch, Mapping):
+        raise ValueError("patch must be a mapping of field names to values")
+    unknown = sorted(set(patch) - set(PATCHABLE_FIELDS))
+    if unknown:
+        allowed = ", ".join(PATCHABLE_FIELDS)
+        raise ValueError(f"unknown field(s): {', '.join(unknown)} (allowed: {allowed})")
+
+    changed: list[str] = []
+    for name in PATCHABLE_FIELDS:
+        if name not in patch:
+            continue
+        value = patch[name]
+        if name == "meta":
+            if value is None:
+                continue
+            if not isinstance(value, Mapping):
+                raise ValueError("meta must be a mapping")
+            merged = dict(item.meta or {})
+            merged.update(value)
+            item.meta = merged
+        elif name == "due_at":
+            if value is None:
+                continue
+            item.due_at = _coerce_datetime(value)
+        elif name == "order_index":
+            if value is None:
+                continue
+            item.order_index = _coerce_order_index(value)
+        else:
+            if value is None:
+                continue
+            setattr(item, name, value)
+        changed.append(name)
+    return changed
+
+
+def _coerce_datetime(value: Any) -> datetime:
+    """Accept an ISO string or a ``datetime`` for a patch value."""
+
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError as exc:
+            raise ValueError(f"due_at is not an ISO datetime: {value}") from exc
+    raise ValueError("due_at must be an ISO datetime string")
+
+
+def _coerce_order_index(value: Any) -> float:
+    """Order keys must be finite: ``NaN`` makes the queue sort undefined."""
+
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("order_index must be a finite number") from exc
+    if not math.isfinite(number):
+        raise ValueError("order_index must be a finite number")
+    return number
 
 
 async def create_item(
@@ -60,6 +161,94 @@ async def create_item(
 
 async def get_item(session: AsyncSession, item_id: str) -> WorkItem | None:
     return await session.get(WorkItem, item_id)
+
+
+async def list_items_by_ids(session: AsyncSession, ids: Sequence[str]) -> list[WorkItem]:
+    """Fetch several items in the caller's order; unknown ids are skipped.
+
+    One query instead of one round trip per id: six ``get_task`` calls cost six
+    turns of a whole conversation context, one ``get_task(ids=[...])`` costs one.
+
+    Args:
+        session: Active database session.
+        ids: Work item ids, duplicates allowed.
+
+    Returns:
+        The rows that exist, in the order the ids were given.
+    """
+
+    unique = list(dict.fromkeys(ids))
+    if not unique:
+        return []
+    rows = (await session.execute(select(WorkItem).where(WorkItem.id.in_(unique)))).scalars().all()
+    by_id = {row.id: row for row in rows}
+    return [by_id[item_id] for item_id in unique if item_id in by_id]
+
+
+def _lookup_key(item: WorkItem) -> tuple[bool, bool, float]:
+    """Preference order for a duplicate ``meta.external_id`` (M29).
+
+    Live rows win over archived ones, an active status wins over a closed one
+    (``done``/``cancelled``/``archived``), and the newest row wins last. Without
+    a fixed order the same reference could name different items between calls.
+    """
+
+    closed = {WorkStatus.done, WorkStatus.cancelled, WorkStatus.archived}
+    stamp = item.created_at.timestamp() if item.created_at else 0.0
+    return (item.archived_at is not None, item.status in closed, -stamp)
+
+
+async def resolve_item(session: AsyncSession, ref: str) -> WorkItem | None:
+    """Resolve an item by id, ``meta.external_id`` or the tail of ``external_ref``.
+
+    Agents read the books-side id (``PM-A2``) in frontmatter and prose, so a
+    lookup that only accepts a UUID sends them into an error-and-retry loop that
+    costs a conversation turn per typo. The order is the M29 contract: exact id
+    first, then ``meta.external_id``, then the historical path tail; duplicates
+    are broken deterministically by :func:`_lookup_key`.
+
+    Args:
+        session: Active database session.
+        ref: A UUID, an ``external_id`` (``PM-A2``) or a path tail
+            (``T-047`` out of ``docs/backlog/T-047.md``).
+
+    Returns:
+        The resolved row, or ``None`` when nothing matches.
+    """
+
+    if not ref:
+        return None
+    item = await session.get(WorkItem, ref)
+    if item is not None:
+        return item
+
+    by_meta = (
+        (
+            await session.execute(
+                select(WorkItem).where(WorkItem.meta["external_id"].as_string() == ref)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if by_meta:
+        return min(by_meta, key=_lookup_key)
+
+    # ``contains`` escapes LIKE wildcards in the reference, so a ``%`` in it
+    # cannot turn into a full-table scan.
+    tails = (
+        (
+            await session.execute(
+                select(WorkItem).where(WorkItem.external_ref.contains(ref, autoescape=True))
+            )
+        )
+        .scalars()
+        .all()
+    )
+    matches = [
+        row for row in tails if (row.external_ref or "").endswith((":" + ref, "/" + ref, ref))
+    ]
+    return min(matches, key=_lookup_key) if matches else None
 
 
 async def list_items(

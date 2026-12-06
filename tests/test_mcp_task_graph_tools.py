@@ -177,3 +177,69 @@ async def test_archived_blocker_frees_manual_edge_target(project: str) -> None:
         await session.commit()
 
     assert await _next_id() == blocked
+
+
+async def test_link_tasks_bulk_creates_edges_in_one_call(project: str) -> None:
+    """A plan's edges travel in one call: ``[{from, to, type?}]``."""
+
+    blocker = await _task("Blocker")
+    first = await _task("First blocked")
+    second = await _task("Second blocked")
+
+    payload = await _call(
+        "link_tasks",
+        {
+            "edges": [
+                {"from": blocker, "to": first},
+                {"from": blocker, "to": second, "type": "blocks"},
+            ]
+        },
+    )
+
+    assert payload["count"] == 2
+    assert payload["created"] == 2
+    assert payload["failed"] == 0
+    assert {record["type"] for record in payload["links"]} == {"blocked_by", "blocks"}
+
+
+async def test_link_tasks_bulk_is_idempotent_and_reports_per_edge_errors(
+    project: str,
+) -> None:
+    blocker = await _task("Blocker")
+    blocked = await _task("Blocked")
+
+    first = await _call("link_tasks", {"edges": [{"from": blocker, "to": blocked}]})
+    second = await _call(
+        "link_tasks",
+        {
+            "edges": [
+                {"from": blocker, "to": blocked},
+                {"from": blocker, "to": "00000000-0000-0000-0000-000000000000"},
+            ]
+        },
+    )
+
+    assert first["created"] == 1
+    assert second["links"][0]["created"] is False
+    assert second["failed"] == 1
+    assert "not found" in second["links"][1]["error"]
+    async with session_scope() as session:
+        edges = list((await session.execute(select(Dependency))).scalars().all())
+    assert len(edges) == 1
+
+
+async def test_link_tasks_resolves_a_books_side_id(project: str) -> None:
+    """``from``/``to`` accept what the prose says, not only a UUID."""
+
+    blocker = await _task("Blocker")
+    blocked = await _task("Blocked")
+    async with session_scope() as session:
+        stored = await session.get(WorkItem, blocker)
+        assert stored is not None
+        stored.meta = {**(stored.meta or {}), "external_id": "PM-A1"}
+        await session.commit()
+
+    payload = await _call("link_tasks", {"edges": [{"from": "PM-A1", "to": blocked}]})
+
+    assert payload["created"] == 1
+    assert payload["links"][0]["from_id"] == blocker

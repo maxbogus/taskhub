@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Sequence
 from datetime import datetime
 from enum import Enum
@@ -10,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from taskhub.config import get_settings
 from taskhub.db import session_scope
@@ -41,10 +41,14 @@ from taskhub.repo.projects import list_projects as repo_list_projects
 from taskhub.repo.templates import get_template as repo_get_template
 from taskhub.repo.templates import list_templates as repo_list_templates
 from taskhub.repo.work_items import (
+    MAX_BATCH_ITEMS,
     add_dependency,
+    apply_patch,
     create_item,
     get_item,
+    list_items_by_ids,
     next_item,
+    resolve_item,
 )
 from taskhub.repo.work_items import (
     list_items as repo_list_items,
@@ -82,6 +86,9 @@ from taskhub.services.gates import (
 )
 from taskhub.services.gates import (
     change_status as change_status_service,
+)
+from taskhub.services.gates import (
+    change_status_batch as change_status_batch_service,
 )
 from taskhub.services.gates import (
     workflow_info as workflow_info_service,
@@ -342,7 +349,7 @@ async def get_context(item_id: str, note_limit: int = 5) -> dict[str, Any]:
     """Return compact task context: parent, children, blockers, recent notes."""
 
     async with session_scope() as session:
-        item = await get_item(session, item_id)
+        item = await resolve_item(session, item_id)
         if item is None:
             raise ValueError(f"work item '{item_id}' not found")
         project = await session.get(Project, item.project_id)
@@ -396,36 +403,76 @@ async def get_context(item_id: str, note_limit: int = 5) -> dict[str, Any]:
         }
 
 
-async def get_task(item_id: str, fields: list[str] | None = None) -> dict[str, Any]:
-    """One task: metadata; pass fields=[description, meta] for the prose.
+def _project_task(item: WorkItem, names: Sequence[str], *, with_meta: bool) -> dict[str, Any]:
+    """Project one item for a single-task reply, dropping empty keys."""
+
+    data: dict[str, Any] = {}
+    for name in names:
+        value = _item_value(item, name)
+        if value is not None and value != {}:
+            data[name] = value
+    if with_meta:
+        data["has"] = {
+            "description": bool(item.description),
+            "acceptance_criteria": bool(item.acceptance_criteria),
+        }
+        data["links"] = {
+            "doc": f"task://{item.id}",
+            "context": f"task://{item.id}/context",
+        }
+    return data
+
+
+async def get_task(
+    item_id: str | None = None,
+    fields: list[str] | None = None,
+    ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """One task, or one compact page for a list of ids.
 
     The default answer is the decision set — id, type, title, status, priority
     and the planning keys — plus ``has`` flags that say whether a description
     or acceptance criteria exist at all. The text itself is a ``fields=``
     request or the ``task://{id}`` resource: a 5 KB body in every read is the
     cost this split exists to avoid.
+
+    ``ids`` answers many tasks in one call (the shape a plan review needs):
+    ``{items, missing, count}``, up to ``MAX_BATCH_ITEMS`` references. Every
+    reference may be a UUID, a books-side id (``PM-A2``) or a path tail.
     """
 
+    names = _check_fields(fields) or TASK_FIELDS
+    if ids is not None:
+        if not ids:
+            return {"items": [], "missing": [], "count": 0}
+        if len(ids) > MAX_BATCH_ITEMS:
+            raise ValueError(f"too many ids: {len(ids)} (max {MAX_BATCH_ITEMS} per call)")
+        async with session_scope() as session:
+            known = {item.id: item for item in await list_items_by_ids(session, ids)}
+            resolved: list[WorkItem] = []
+            seen: set[str] = set()
+            missing: list[str] = []
+            for ref in ids:
+                item = known.get(ref) or await resolve_item(session, ref)
+                if item is None:
+                    missing.append(ref)
+                    continue
+                if item.id in seen:
+                    continue
+                seen.add(item.id)
+                resolved.append(item)
+            return {
+                "items": [_project_task(item, names, with_meta=False) for item in resolved],
+                "missing": list(dict.fromkeys(missing)),
+                "count": len(resolved),
+            }
+    if not item_id:
+        raise ValueError("pass item_id or ids")
     async with session_scope() as session:
-        item = await get_item(session, item_id)
+        item = await resolve_item(session, item_id)
         if item is None:
             raise ValueError(f"work item '{item_id}' not found")
-        names = _check_fields(fields) or TASK_FIELDS
-        data: dict[str, Any] = {}
-        for name in names:
-            value = _item_value(item, name)
-            if value is not None and value != {}:
-                data[name] = value
-        if not fields:
-            data["has"] = {
-                "description": bool(item.description),
-                "acceptance_criteria": bool(item.acceptance_criteria),
-            }
-            data["links"] = {
-                "doc": f"task://{item.id}",
-                "context": f"task://{item.id}/context",
-            }
-        return data
+        return _project_task(item, names, with_meta=not fields)
 
 
 async def get_next_item(
@@ -450,7 +497,7 @@ async def get_next_item(
 
 
 async def update_task(
-    item_id: str,
+    item_id: str | None = None,
     title: str | None = None,
     description: str | None = None,
     priority: int | None = None,
@@ -460,53 +507,76 @@ async def update_task(
     acceptance_criteria: str | None = None,
     meta: dict[str, Any] | None = None,
     order_index: float | None = None,
+    items: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Update mutable fields; status changes must go through ``change_status``.
+    """Update mutable fields of one task or many; status goes through change_status.
 
     ``order_index`` moves an item inside its priority band: the queue sorts by
     priority first, then ``order_index``, then ``created_at``. Imported items all
     start at ``1000.0``, so without this a plan cannot choose its own order.
+
+    ``items`` is the bulk form — ``[{item_id, priority?, meta?, ...}]`` — and
+    answers ``{updated: [{id, changed}], count, failed}``. One bad entry does
+    not sink the batch: its savepoint rolls back and the error travels with it.
     """
 
+    if items is not None:
+        if not items:
+            raise ValueError("items is empty: pass at least one item or use item_id")
+        return await _update_many(items)
+    if not item_id:
+        raise ValueError("pass item_id or items")
+    patch: dict[str, Any] = {
+        "title": title,
+        "description": description,
+        "priority": priority,
+        "estimate_hours": estimate_hours,
+        "due_at": due_at,
+        "required_skill": required_skill,
+        "acceptance_criteria": acceptance_criteria,
+        "meta": meta,
+        "order_index": order_index,
+    }
     async with session_scope() as session:
-        item = await get_item(session, item_id)
+        item = await resolve_item(session, item_id)
         if item is None:
             raise ValueError(f"work item '{item_id}' not found")
-        changed: list[str] = []
-        if title is not None:
-            item.title = title
-            changed.append("title")
-        if description is not None:
-            item.description = description
-            changed.append("description")
-        if priority is not None:
-            item.priority = priority
-            changed.append("priority")
-        if estimate_hours is not None:
-            item.estimate_hours = estimate_hours
-            changed.append("estimate_hours")
-        if due_at is not None:
-            item.due_at = _parse_dt(due_at)
-            changed.append("due_at")
-        if required_skill is not None:
-            item.required_skill = required_skill
-            changed.append("required_skill")
-        if acceptance_criteria is not None:
-            item.acceptance_criteria = acceptance_criteria
-            changed.append("acceptance_criteria")
-        if meta is not None:
-            merged = dict(item.meta or {})
-            merged.update(meta)
-            item.meta = merged
-            changed.append("meta")
-        if order_index is not None:
-            if not math.isfinite(order_index):
-                raise ValueError("order_index must be a finite number")
-            item.order_index = order_index
-            changed.append("order_index")
+        changed = apply_patch(item, patch)
         await session.commit()
         # An ack, not the item: echoing it back would cost ~2 KB per edit.
         return {"id": item.id, "status": item.status.value, "changed": changed}
+
+
+async def _update_many(items: list[dict[str, Any]]) -> dict[str, Any]:
+    """Apply one patch per item, each in its own savepoint; report per row."""
+
+    if len(items) > MAX_BATCH_ITEMS:
+        raise ValueError(f"too many items: {len(items)} (max {MAX_BATCH_ITEMS} per call)")
+    results: list[dict[str, Any]] = []
+    async with session_scope() as session:
+        for entry in items:
+            if not isinstance(entry, dict):
+                raise ValueError("each item must be a mapping of item_id and fields")
+            payload = dict(entry)
+            ref = payload.pop("item_id", None) or payload.pop("id", None)
+            if not isinstance(ref, str) or not ref:
+                raise ValueError("each item needs an item_id")
+            try:
+                async with session.begin_nested():
+                    item = await resolve_item(session, ref)
+                    if item is None:
+                        raise ValueError(f"work item '{ref}' not found")
+                    changed = apply_patch(item, payload)
+            except ValueError as exc:
+                results.append({"item_id": ref, "error": str(exc)})
+                continue
+            results.append({"id": item.id, "changed": changed})
+        await session.commit()
+    return {
+        "updated": results,
+        "count": len(results),
+        "failed": sum(1 for record in results if "error" in record),
+    }
 
 
 def _serialize_dependency(dependency: Dependency, *, created: bool) -> dict[str, Any]:
@@ -522,62 +592,168 @@ def _serialize_dependency(dependency: Dependency, *, created: bool) -> dict[str,
     }
 
 
+async def _link_once(
+    session: AsyncSession, from_id: str, to_id: str, dependency_type: DependencyType
+) -> tuple[Dependency, bool]:
+    """Create one manual edge or return the existing one; never commits."""
+
+    resolved: list[str] = []
+    for item_id in (from_id, to_id):
+        item = await resolve_item(session, item_id)
+        if item is None:
+            raise ValueError(f"work item '{item_id}' not found")
+        resolved.append(item.id)
+    source, target = resolved
+    if source == target:
+        raise ValueError("an item cannot depend on itself")
+    existing = (
+        await session.execute(
+            select(Dependency).where(
+                Dependency.from_id == source,
+                Dependency.to_id == target,
+                Dependency.type == dependency_type,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        return existing, False
+    dependency = await add_dependency(session, from_id=source, to_id=target, type=dependency_type)
+    return dependency, True
+
+
+def _dependency_type(value: str) -> DependencyType:
+    """Parse an edge type name with the allowed list in the error."""
+
+    try:
+        return DependencyType(value)
+    except ValueError as exc:
+        allowed = ", ".join(kind.value for kind in DependencyType)
+        raise ValueError(f"unknown dependency type '{value}' (allowed: {allowed})") from exc
+
+
 async def link_tasks(
-    from_id: str,
-    to_id: str,
+    from_id: str | None = None,
+    to_id: str | None = None,
     type: str = "blocked_by",
+    edges: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Create a manual dependency edge between two work items.
+    """Create one manual dependency edge or a list of them.
 
     For ``blocked_by`` the meaning reads "``to_id`` is blocked by ``from_id``";
     ``blocks`` says the same from the other side; ``relates`` only links. The
     edge is marked ``manual``, so a re-import never reconciles it away, and
     repeating it returns the existing row with ``created=false``.
+
+    ``edges`` is the bulk form — ``[{from, to, type?}]`` — and answers
+    ``{links: [{from_id, to_id, type, created}], count, created, failed}``. A
+    plan with forty edges costs one call, not forty.
     """
 
+    if edges is not None:
+        if not edges:
+            raise ValueError("edges is empty: pass at least one edge or use from_id/to_id")
+        return await _link_many(edges)
+    if not from_id or not to_id:
+        raise ValueError("pass from_id and to_id, or edges")
+    dependency_type = _dependency_type(type)
     async with session_scope() as session:
-        for item_id in (from_id, to_id):
-            if await get_item(session, item_id) is None:
-                raise ValueError(f"work item '{item_id}' not found")
-        try:
-            dependency_type = DependencyType(type)
-        except ValueError as exc:
-            allowed = ", ".join(kind.value for kind in DependencyType)
-            raise ValueError(f"unknown dependency type '{type}' (allowed: {allowed})") from exc
-        if from_id == to_id:
-            raise ValueError("an item cannot depend on itself")
-        existing = (
-            await session.execute(
-                select(Dependency).where(
-                    Dependency.from_id == from_id,
-                    Dependency.to_id == to_id,
-                    Dependency.type == dependency_type,
-                )
-            )
-        ).scalar_one_or_none()
-        if existing is not None:
-            return _serialize_dependency(existing, created=False)
-        dependency = await add_dependency(
-            session, from_id=from_id, to_id=to_id, type=dependency_type
-        )
+        dependency, created = await _link_once(session, from_id, to_id, dependency_type)
         await session.commit()
-        return _serialize_dependency(dependency, created=True)
+        return _serialize_dependency(dependency, created=created)
+
+
+async def _link_many(edges: list[dict[str, Any]]) -> dict[str, Any]:
+    """Create many edges, each in its own savepoint; report per edge."""
+
+    if len(edges) > MAX_BATCH_ITEMS:
+        raise ValueError(f"too many edges: {len(edges)} (max {MAX_BATCH_ITEMS} per call)")
+    results: list[dict[str, Any]] = []
+    async with session_scope() as session:
+        for entry in edges:
+            if not isinstance(entry, dict):
+                raise ValueError("each edge must be a mapping of from, to and type")
+            source = entry.get("from") or entry.get("from_id")
+            target = entry.get("to") or entry.get("to_id")
+            if not isinstance(source, str) or not isinstance(target, str):
+                raise ValueError("each edge needs from and to")
+            try:
+                dependency_type = _dependency_type(str(entry.get("type") or "blocked_by"))
+                async with session.begin_nested():
+                    dependency, created = await _link_once(session, source, target, dependency_type)
+            except ValueError as exc:
+                results.append({"from_id": source, "to_id": target, "error": str(exc)})
+                continue
+            results.append(
+                {
+                    "from_id": dependency.from_id,
+                    "to_id": dependency.to_id,
+                    "type": dependency.type.value,
+                    "created": created,
+                }
+            )
+        await session.commit()
+    return {
+        "links": results,
+        "count": len(results),
+        "created": sum(1 for record in results if record.get("created")),
+        "failed": sum(1 for record in results if "error" in record),
+    }
 
 
 async def change_status(
-    item_id: str,
-    target_status: str,
+    item_id: str | None = None,
+    target_status: str | None = None,
     role: str = "agent",
     actor: str = "mcp-client",
     note: str | None = None,
+    items: list[dict[str, Any]] | None = None,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Move a work item through the role-aware workflow with gates."""
+    """Move one task or a batch through the gates; the reply names the next steps.
 
+    A single move answers ``{item_id, from_status, to_status, note_id, next}``:
+    ``next`` lists the targets the role may reach from the new status, which
+    removes the ``get_workflow`` call an agent needs after every move.
+
+    ``items`` is the bulk form — ``[{item_id, status, note?, patch?}]`` — and
+    answers ``{results: [{item_id, from_status, to_status, note_id, error?}],
+    ok, failed}``. Each item runs in its own savepoint, so one gate failure does
+    not discard the batch; ``patch`` sets the fields a gate needs
+    (``estimate_hours``, ``meta.rice``, ``acceptance_criteria``) in the same
+    call, and ``dry_run`` reports what the gates would say without writing.
+    """
+
+    if items is not None:
+        if not items:
+            raise ValueError("items is empty: pass at least one item or use item_id")
+        async with session_scope() as session:
+            try:
+                batch = await change_status_batch_service(
+                    session,
+                    items,
+                    role=role,
+                    actor=actor,
+                    note=note,
+                    dry_run=dry_run,
+                )
+            except (FlowError, ValueError):
+                await session.rollback()
+                raise
+            if dry_run:
+                await session.rollback()
+            else:
+                await session.commit()
+        return batch.to_dict()
+    if not item_id or not target_status:
+        raise ValueError("pass item_id and target_status, or a list of items")
     async with session_scope() as session:
+        item = await resolve_item(session, item_id)
+        if item is None:
+            raise ValueError(f"work item '{item_id}' not found")
         try:
             result = await change_status_service(
                 session,
-                item_id,
+                item.id,
                 target_status,
                 role=role,
                 actor=actor,
@@ -591,6 +767,7 @@ async def change_status(
             "from_status": result.from_status,
             "to_status": result.to_status,
             "note_id": result.note_id,
+            "next": list(result.allowed_next),
         }
 
 
@@ -920,13 +1097,26 @@ def _serialize_note(note: Note) -> dict[str, Any]:
 
 async def add_note(
     project_slug: str,
-    content: str,
+    content: str | None = None,
     work_item_id: str | None = None,
     kind: str = "comment",
     author: str = "mcp-client",
+    notes: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Append a note to a project, optionally attached to a work item."""
+    """Append one note or a batch; bodies travel as snippets, not as text.
 
+    ``notes`` is the bulk form — ``[{content, kind?, work_item_id?}]`` — and
+    answers ``{notes: [{note_id, kind}], count, failed}``. A handoff with five
+    decisions costs one call, not five; a bad entry reports its own error and
+    leaves the rest written.
+    """
+
+    if notes is not None:
+        if not notes:
+            raise ValueError("notes is empty: pass at least one note or use content")
+        return await _add_notes(project_slug, notes, author=author)
+    if content is None:
+        raise ValueError("pass content or notes")
     try:
         note_kind = NoteKind(kind)
     except ValueError as exc:
@@ -935,20 +1125,74 @@ async def add_note(
         project = await get_project_by_slug(session, project_slug)
         if project is None:
             raise ValueError(f"project '{project_slug}' not found")
+        item_id = work_item_id
         if work_item_id is not None:
-            item = await get_item(session, work_item_id)
+            item = await resolve_item(session, work_item_id)
             if item is None:
                 raise ValueError(f"work item '{work_item_id}' not found")
+            item_id = item.id
         note = await repo_add_note(
             session,
             project_id=project.id,
             content=content,
-            work_item_id=work_item_id,
+            work_item_id=item_id,
             kind=note_kind,
             author=author,
         )
         await session.commit()
         return _serialize_note(note)
+
+
+async def _add_notes(
+    project_slug: str, notes: list[dict[str, Any]], *, author: str
+) -> dict[str, Any]:
+    """Append many notes, each in its own savepoint; report per note."""
+
+    if len(notes) > MAX_BATCH_ITEMS:
+        raise ValueError(f"too many notes: {len(notes)} (max {MAX_BATCH_ITEMS} per call)")
+    results: list[dict[str, Any]] = []
+    async with session_scope() as session:
+        project = await get_project_by_slug(session, project_slug)
+        if project is None:
+            raise ValueError(f"project '{project_slug}' not found")
+        for entry in notes:
+            if not isinstance(entry, dict):
+                raise ValueError("each note must be a mapping of content, kind and work_item_id")
+            text = entry.get("content")
+            if not isinstance(text, str) or not text.strip():
+                results.append({"error": "each note needs content"})
+                continue
+            try:
+                note_kind = NoteKind(str(entry.get("kind") or "comment"))
+            except ValueError as exc:
+                results.append({"error": str(exc)})
+                continue
+            try:
+                async with session.begin_nested():
+                    target = entry.get("work_item_id")
+                    if target is not None:
+                        item = await resolve_item(session, str(target))
+                        if item is None:
+                            raise ValueError(f"work item '{target}' not found")
+                        target = item.id
+                    note = await repo_add_note(
+                        session,
+                        project_id=project.id,
+                        content=text,
+                        work_item_id=target,
+                        kind=note_kind,
+                        author=author,
+                    )
+            except ValueError as exc:
+                results.append({"error": str(exc)})
+                continue
+            results.append({"note_id": note.id, "kind": note.kind.value})
+        await session.commit()
+    return {
+        "notes": results,
+        "count": len(results),
+        "failed": sum(1 for record in results if "error" in record),
+    }
 
 
 async def search_notes(

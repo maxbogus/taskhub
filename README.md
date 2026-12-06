@@ -400,6 +400,15 @@ the tools are prefixed `mcp__taskhub__`.
 Resources: `task://{id}`, `task://{id}/context`, `project://{slug}/backlog`,
 `project://{slug}/notes`, `project://{slug}/specs`, `project://{slug}/claims`.
 
+The five task tools answer a **list** as well as a single row — `get_task(ids)`,
+`update_task(items)`, `link_tasks(edges)`, `add_note(notes)` and
+`change_status(items, patch?, dry_run?)` — because an agent pays per round trip,
+not per byte: one bulk ack replaces twenty turns of a 150–250 k-token context.
+A batch is best-effort per item (own savepoint), writes one summary audit note
+and caps at 100 rows. `change_status` also returns `next` (the targets the role
+may reach), and every task reference accepts a books-side id (`PM-A2`) besides
+a UUID. See `docs/AGENT_API.md`, "One call instead of N".
+
 ### Agent economics tools
 
 | Tool | Purpose |

@@ -5,7 +5,9 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -18,6 +20,10 @@ from taskhub.models import Base
 
 _engine: AsyncEngine | None = None
 _sessionmaker: async_sessionmaker[AsyncSession] | None = None
+
+#: How long a writer waits for the write lock, ms. Without it the second writer
+#: fails with ``database is locked`` immediately: SQLite does not wait by default.
+SQLITE_BUSY_TIMEOUT_MS = 30_000
 
 
 def sqlite_file_path(db_url: str) -> Path | None:
@@ -40,6 +46,27 @@ def ensure_db_parent(db_url: str) -> None:
         path.expanduser().parent.mkdir(parents=True, exist_ok=True)
 
 
+def _install_sqlite_pragmas(engine: AsyncEngine) -> None:
+    """Enable WAL, ``busy_timeout`` and ``synchronous=NORMAL`` on every connection.
+
+    ``journal_mode=WAL`` stops readers from blocking the writer and
+    ``busy_timeout`` turns the instant ``database is locked`` into a wait, which
+    is what lets the MCP daemon and the CLI share one file-backed database.
+    ``synchronous=NORMAL`` is the recommended companion of WAL: fsync on commit,
+    no corruption on process crash.
+    """
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _set_pragmas(dbapi_connection: Any, _record: Any) -> None:
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+            cursor.execute("PRAGMA synchronous=NORMAL")
+        finally:
+            cursor.close()
+
+
 def get_engine(db_url: str | None = None) -> AsyncEngine:
     """Return the process-wide async engine, creating it on first use."""
 
@@ -47,7 +74,18 @@ def get_engine(db_url: str | None = None) -> AsyncEngine:
     if _engine is None:
         url = db_url or get_settings().db_url
         ensure_db_parent(url)
-        _engine = create_async_engine(url, echo=False, future=True)
+        if sqlite_file_path(url) is not None:
+            # aiosqlite прокидывает timeout в sqlite3.connect — второй уровень
+            # защиты поверх PRAGMA busy_timeout.
+            _engine = create_async_engine(
+                url,
+                echo=False,
+                future=True,
+                connect_args={"timeout": SQLITE_BUSY_TIMEOUT_MS / 1000},
+            )
+            _install_sqlite_pragmas(_engine)
+        else:
+            _engine = create_async_engine(url, echo=False, future=True)
     return _engine
 
 

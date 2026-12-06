@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -20,7 +21,7 @@ from taskhub.models import (
     WorkItemType,
     WorkStatus,
 )
-from taskhub.repo.work_items import get_item
+from taskhub.repo.work_items import MAX_BATCH_ITEMS, apply_patch, get_item, resolve_item
 
 ROLE_TRANSITIONS: dict[AgentRole, dict[WorkStatus, set[WorkStatus]]] = {
     AgentRole.agent: {
@@ -83,6 +84,23 @@ class StatusChange:
     from_status: str
     to_status: str
     note_id: str | None
+    #: Targets the same role may move the item to next. Carrying them in the ack
+    #: removes the ``get_workflow`` call an agent otherwise needs after a move.
+    allowed_next: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class BatchChange:
+    """Outcome of a bulk transition: one row per item, never an all-or-nothing blob."""
+
+    results: list[dict[str, Any]]
+    ok: int
+    failed: int
+
+    def to_dict(self) -> dict[str, Any]:
+        """Render the reply: per-item outcomes plus the counters."""
+
+        return {"results": self.results, "ok": self.ok, "failed": self.failed}
 
 
 def _flow_config(project: Project) -> dict[str, Any]:
@@ -174,24 +192,11 @@ async def check_done_gate(session: AsyncSession, item: WorkItem) -> list[str]:
     return await gate_errors(session, item, WorkStatus.done)
 
 
-async def change_status(
-    session: AsyncSession,
-    item_id: str,
-    target_status: str,
-    *,
-    role: str = "agent",
-    actor: str = "mcp-client",
-    note: str | None = None,
-) -> StatusChange:
-    """Validate a role-aware transition, apply gates and write an audit note."""
+async def _resolve_target(
+    session: AsyncSession, item: WorkItem, target_status: str, role: str
+) -> tuple[WorkStatus, AgentRole, Project]:
+    """Parse the target status and role, and load the owning project."""
 
-    item = await get_item(session, item_id)
-    if item is None:
-        raise FlowError(f"work item '{item_id}' not found")
-    if item.type is WorkItemType.requirement:
-        raise FlowError(
-            f"requirement '{item_id}' is a reference node; edit the requirement artifact instead"
-        )
     try:
         target = WorkStatus(target_status)
     except ValueError as exc:
@@ -200,10 +205,83 @@ async def change_status(
         role_enum = AgentRole(role)
     except ValueError as exc:
         raise FlowError(f"unknown role: {role}") from exc
-
     project = await session.get(Project, item.project_id)
     if project is None:
         raise FlowError(f"project '{item.project_id}' not found")
+    return target, role_enum, project
+
+
+def _assert_transition(
+    project: Project, role_enum: AgentRole, item: WorkItem, target: WorkStatus
+) -> None:
+    """Raise when the role may not move the item away from its current status."""
+
+    if target not in allowed_targets(project, role_enum, item.status):
+        raise FlowError(
+            f"transition {item.status.value} -> {target.value} "
+            f"is not allowed for role {role_enum.value}"
+        )
+
+
+def _allowed_sorted(project: Project, role_enum: AgentRole, status: WorkStatus) -> tuple[str, ...]:
+    """Sorted names of the statuses a role may reach from ``status``."""
+
+    return tuple(sorted(entry.value for entry in allowed_targets(project, role_enum, status)))
+
+
+def _shadow(item: WorkItem) -> WorkItem:
+    """A detached copy used to dry-run gates with a patch applied.
+
+    The copy keeps :func:`apply_patch` the only place that knows how a patch
+    touches a row: a dry run exercises the same rules without adding a dirty
+    object to the session.
+    """
+
+    return WorkItem(
+        id=item.id,
+        project_id=item.project_id,
+        type=item.type,
+        title=item.title,
+        status=item.status,
+        priority=item.priority,
+        order_index=item.order_index,
+        estimate_hours=item.estimate_hours,
+        due_at=item.due_at,
+        required_skill=item.required_skill,
+        acceptance_criteria=item.acceptance_criteria,
+        external_ref=item.external_ref,
+        meta=dict(item.meta or {}),
+        created_at=item.created_at,
+        started_at=item.started_at,
+        done_at=item.done_at,
+        archived_at=item.archived_at,
+    )
+
+
+async def change_status(
+    session: AsyncSession,
+    item_id: str,
+    target_status: str,
+    *,
+    role: str = "agent",
+    actor: str = "mcp-client",
+    note: str | None = None,
+    audit: bool = True,
+) -> StatusChange:
+    """Validate a role-aware transition, apply gates and write an audit note.
+
+    ``audit=False`` skips the per-item note because the caller writes one
+    summary note for a whole batch; the transition itself is unchanged.
+    """
+
+    item = await get_item(session, item_id)
+    if item is None:
+        raise FlowError(f"work item '{item_id}' not found")
+    if item.type is WorkItemType.requirement:
+        raise FlowError(
+            f"requirement '{item_id}' is a reference node; edit the requirement artifact instead"
+        )
+    target, role_enum, project = await _resolve_target(session, item, target_status, role)
 
     if target is item.status:
         return StatusChange(
@@ -211,14 +289,10 @@ async def change_status(
             from_status=item.status.value,
             to_status=target.value,
             note_id=None,
+            allowed_next=_allowed_sorted(project, role_enum, target),
         )
 
-    allowed = allowed_targets(project, role_enum, item.status)
-    if target not in allowed:
-        raise FlowError(
-            f"transition {item.status.value} -> {target.value} "
-            f"is not allowed for role {role_enum.value}"
-        )
+    _assert_transition(project, role_enum, item, target)
 
     errors = await gate_errors(session, item, target)
     if errors:
@@ -238,25 +312,30 @@ async def change_status(
     else:
         item.archived_at = None
 
-    note_row = Note(
-        project_id=item.project_id,
-        work_item_id=item.id,
-        kind=NoteKind.comment,
-        content=note or f"status: {previous.value} -> {target.value}",
-        author=actor,
-        meta={
-            "from": previous.value,
-            "to": target.value,
-            "role": role_enum.value,
-        },
-    )
-    session.add(note_row)
-    await session.flush()
+    note_id: str | None = None
+    if audit:
+        note_row = Note(
+            project_id=item.project_id,
+            work_item_id=item.id,
+            kind=NoteKind.comment,
+            content=note or f"status: {previous.value} -> {target.value}",
+            author=actor,
+            meta={
+                "from": previous.value,
+                "to": target.value,
+                "role": role_enum.value,
+            },
+        )
+        session.add(note_row)
+        await session.flush()
+        note_id = note_row.id
+
     return StatusChange(
         item_id=item.id,
         from_status=previous.value,
         to_status=target.value,
-        note_id=note_row.id,
+        note_id=note_id,
+        allowed_next=_allowed_sorted(project, role_enum, target),
     )
 
 
@@ -286,3 +365,191 @@ async def workflow_info(session: AsyncSession, item_id: str, role: str = "agent"
         "allowed": sorted(target.value for target in allowed),
         "gates": gates,
     }
+
+
+def _parse_update(entry: Any, index: int) -> dict[str, Any]:
+    """Validate one bulk update entry; raise before anything is written."""
+
+    if not isinstance(entry, Mapping):
+        raise FlowError(f"update {index}: each entry must be a mapping")
+    ref = entry.get("item_id") or entry.get("id")
+    status = entry.get("status") or entry.get("target_status")
+    if not isinstance(ref, str) or not ref:
+        raise FlowError(f"update {index}: item_id is required")
+    if not isinstance(status, str) or not status:
+        raise FlowError(f"update {index}: status is required")
+    patch = entry.get("patch")
+    if patch is not None and not isinstance(patch, Mapping):
+        raise FlowError(f"update {index}: patch must be a mapping")
+    note = entry.get("note")
+    if note is not None and not isinstance(note, str):
+        raise FlowError(f"update {index}: note must be a string")
+    return {"item_id": ref, "status": status, "patch": patch, "note": note}
+
+
+async def _change_one(
+    session: AsyncSession,
+    entry: Mapping[str, Any],
+    *,
+    role: str,
+    actor: str,
+    dry_run: bool,
+    note_per_item: bool,
+    default_note: str | None,
+) -> tuple[dict[str, Any], str]:
+    """Move one item of a batch; returns its record and its project id."""
+
+    item = await resolve_item(session, str(entry["item_id"]))
+    if item is None:
+        raise FlowError(f"work item '{entry['item_id']}' not found")
+    if item.type is WorkItemType.requirement:
+        raise FlowError(
+            f"requirement '{item.id}' is a reference node; edit the requirement artifact instead"
+        )
+    patch = entry.get("patch")
+
+    if dry_run:
+        shadow = _shadow(item)
+        if patch:
+            apply_patch(shadow, patch)
+        target, role_enum, project = await _resolve_target(
+            session, item, str(entry["status"]), role
+        )
+        if target is not item.status:
+            _assert_transition(project, role_enum, item, target)
+            errors = await gate_errors(session, shadow, target)
+            if errors:
+                raise FlowError("; ".join(errors))
+        record: dict[str, Any] = {
+            "item_id": item.id,
+            "from_status": item.status.value,
+            "to_status": target.value,
+            "dry_run": True,
+        }
+        return record, item.project_id
+
+    if patch:
+        apply_patch(item, patch)
+        await session.flush()
+    change = await change_status(
+        session,
+        item.id,
+        str(entry["status"]),
+        role=role,
+        actor=actor,
+        note=entry["note"] or (default_note if note_per_item else None),
+        audit=note_per_item,
+    )
+    record = {
+        "item_id": change.item_id,
+        "from_status": change.from_status,
+        "to_status": change.to_status,
+        "note_id": change.note_id,
+    }
+    return record, item.project_id
+
+
+async def change_status_batch(
+    session: AsyncSession,
+    updates: Sequence[Mapping[str, Any]],
+    *,
+    role: str = "agent",
+    actor: str = "mcp-client",
+    note: str | None = None,
+    note_per_item: bool = False,
+    dry_run: bool = False,
+    atomic: bool = False,
+) -> BatchChange:
+    """Move many items in one call and report one outcome per item.
+
+    Best-effort by default: each item runs inside its own savepoint, so a gate
+    that fails on one row (a missing ``meta.rice``) leaves the other rows
+    applied instead of discarding the whole batch. ``atomic=True`` drops the
+    savepoints and lets the first failure abort the call.
+
+    Audit trail: one summary note per project for the batch, and every record
+    points at it. ``note_per_item=True`` restores the per-item note the single
+    call writes. ``dry_run`` runs the same transitions — patch included —
+    without writing anything.
+    """
+
+    parsed = [_parse_update(entry, index) for index, entry in enumerate(updates)]
+    if not parsed:
+        raise FlowError("no updates given")
+    if len(parsed) > MAX_BATCH_ITEMS:
+        raise FlowError(f"too many updates: {len(parsed)} (max {MAX_BATCH_ITEMS} per call)")
+
+    results: list[dict[str, Any]] = []
+    by_project: dict[str, list[dict[str, Any]]] = {}
+
+    for entry in parsed:
+        try:
+            if atomic:
+                record, project_id = await _change_one(
+                    session,
+                    entry,
+                    role=role,
+                    actor=actor,
+                    dry_run=dry_run,
+                    note_per_item=note_per_item,
+                    default_note=note,
+                )
+            else:
+                async with session.begin_nested():
+                    record, project_id = await _change_one(
+                        session,
+                        entry,
+                        role=role,
+                        actor=actor,
+                        dry_run=dry_run,
+                        note_per_item=note_per_item,
+                        default_note=note,
+                    )
+        except (FlowError, ValueError) as exc:
+            if atomic:
+                raise
+            results.append({"item_id": entry["item_id"], "error": str(exc)})
+            continue
+        results.append(record)
+        if not dry_run and record["from_status"] != record["to_status"]:
+            record["_project_id"] = project_id
+            by_project.setdefault(project_id, []).append(record)
+
+    if not dry_run and not note_per_item and by_project:
+        summary_ids = await _write_summary_notes(session, by_project, note=note, actor=actor)
+        for record in results:
+            project_id = record.pop("_project_id", None)
+            if project_id is not None:
+                record["note_id"] = summary_ids[project_id]
+
+    ok = sum(1 for record in results if "error" not in record)
+    return BatchChange(results=results, ok=ok, failed=len(results) - ok)
+
+
+async def _write_summary_notes(
+    session: AsyncSession,
+    by_project: Mapping[str, Sequence[Mapping[str, Any]]],
+    *,
+    note: str | None,
+    actor: str,
+) -> dict[str, str]:
+    """Write one audit note per project for a whole batch; returns ids by project."""
+
+    note_ids: dict[str, str] = {}
+    for project_id, records in by_project.items():
+        lines = "; ".join(
+            f"{record['item_id']}: {record['from_status']}->{record['to_status']}"
+            for record in records
+        )
+        row = Note(
+            project_id=project_id,
+            work_item_id=None,
+            kind=NoteKind.comment,
+            content=f"{note or 'bulk status change'}: {len(records)} item(s) — {lines}",
+            author=actor,
+            meta={"batch": True, "count": len(records)},
+        )
+        session.add(row)
+        await session.flush()
+        note_ids[project_id] = row.id
+    return note_ids

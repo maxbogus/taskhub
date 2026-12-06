@@ -6,6 +6,37 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Bulk task operations.** The task tools answer a list as well as a row:
+  `get_task(ids=[...])` → `{items, missing, count}`, `update_task(items=[...])`,
+  `link_tasks(edges=[{from, to, type?}])`, `add_note(notes=[...])` and
+  `change_status(items=[{item_id, status, note?, patch?}], dry_run?)`. A batch is
+  best-effort per item (its own savepoint, so a failed gate rolls back that row
+  only), writes **one** summary audit note per project (`note_per_item=true`
+  restores the per-item note) and caps at 100 rows. Measured on the eight
+  TaskHub sessions of 6 December: 147 turns, 388 calls, 29.7 M input tokens —
+  and 66 of those turns did one or two writes each (55 % of the tokens), while
+  every reply together was ~300 KB. The cost was round trips, not bytes; a
+  mechanical replay of the same calls with batches of ten cuts 388 calls to 130.
+- **`change_status` names the next steps.** The ack carries `next` — the targets
+  the role may reach from the new status — which removes the `get_workflow`
+  call an agent otherwise needs after every move.
+- **Human ids resolve everywhere.** `get_task`, `get_context`, `update_task`,
+  `add_note` and `change_status` accept a books-side id (`PM-A2`) or an
+  `external_ref` tail besides a UUID, in the deterministic M29 order (exact id →
+  `meta.external_id` → path tail; live before archived, active before closed,
+  newest last). Three `PM-A2 not found` turns in one session were the price of a
+  UUID-only lookup.
+- `taskhub.repo.work_items.apply_patch` — one field-allowlist patcher shared by
+  the single and the bulk update paths, so a typo raises instead of silently
+  doing nothing.
+
+### Fixed
+
+- `docs/AGENT_API.md` named the `change_status` argument `status`; the tool
+  takes `target_status` (the bulk form uses `status` per entry).
+
 ## [0.3.0] — 2026-12-06
 
 ### Added
