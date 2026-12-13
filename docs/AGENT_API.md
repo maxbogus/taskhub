@@ -140,17 +140,33 @@ Rules of the contract:
 
 ### How the CLI output is read
 
-The ITSF commands print for humans; the tools parse that text. The formats
-below are the contract — a change in the CLI wording is a change in the
-tool's contract.
+Since ITSF `DX-0.1`, the three gates the tools wrap emit a machine envelope
+next to the human text: run them with `--json` and read fields, not wording.
+The envelope is the same for every gate:
+
+```json
+{"schema_version": "1", "ok": true, "problems": [], "details": {}}
+```
+
+`ok` means "no problems"; `problems[]` carries the reasons; `details` carries
+the command-specific payload. A tool maps the envelope into its documented
+response — `details.out_root` → `out_root`, `details.run_count` → `run_count`,
+`details.runs` → `runs[]`, and so on. `schema_version` is part of the
+contract: a bump is a breaking change and the tool follows it.
 
 | Command | Output | How it is read |
 |---|---|---|
-| `make list-runs` | one run id per line | split by lines |
-| `make check-run` | `check-run: FAILED (<dir>) — N problems:` then `  - <problem>` | problem count and the lines after it |
-| `make check-gate` | `check-gate: FAILED (<file>) — N problems:` then `  - <problem>` | same shape as `check-run` |
-| `make scaffold` | `Scaffold: <dir> (tier=base, packs=none, created=N, skipped=M)` | the two counters |
+| `make list-runs` | JSON envelope, payload in `details.runs[]` | `--json`, read `details` |
+| `make check-run` | JSON envelope, payload in `details.run_dir` | `--json`, read `ok` and `problems[]` |
+| `make check-gate` | JSON envelope, payload in `details.file` / `details.gate` | `--json`, read `ok` and `problems[]` |
+| `make scaffold` | `Scaffold: <dir> (tier=base, packs=none, created=N, skipped=M)` | text — the two counters (no `--json` yet) |
 | `make taskhub-export` | a JSON object | parsed as JSON |
+
+`make scaffold` and `make taskhub-export` are outside `DX-0.1`: the first still
+prints for humans, the second already prints JSON, and their tools read that
+output as before. Only the gates gained `--json`; the human text without the
+flag is unchanged, so a fallback to text parsing sees the same wording.
+
 
 ### Paths
 
