@@ -19,6 +19,11 @@ scripts/migrations/
 # Node (promptfoo eval harness)
 node_modules/
 package-lock.json
+# Yarn Plug'n'Play artefacts (the eval harness uses npm, not yarn)
+yarn.lock
+.pnp.cjs
+.pnp.loader.mjs
+.yarn/
 
 # Tooling caches
 .pytest_cache/
@@ -35,6 +40,10 @@ htmlcov/
 .env.*
 !.env.example
 backups/
+
+# Provider billing exports (account ids / masked API keys — never commit)
+amount-*.csv
+cost-*.csv
 
 # Machine-local MCP client config (regenerate with `taskhub mcp-config`)
 .mcp.json

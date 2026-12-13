@@ -61,3 +61,32 @@ prices:
     cache_read_usd_per_mtok: 1.25
     cache_write_usd_per_mtok: 0.0
     valid_from: "2026-01-01T00:00:00"
+
+  # --- Используемые legacy/актуальные модели (добавлено 2026-12) ---
+  # DeepSeek. Off-peak; peak (пн–пт 01:00–04:00 и 06:00–10:00 UTC) = ×2.
+  - pattern: "deepseek-chat"
+    provider: deepseek
+    input_usd_per_mtok: 0.27
+    output_usd_per_mtok: 1.10
+    cache_read_usd_per_mtok: 0.07
+    cache_write_usd_per_mtok: 0.27
+
+  - pattern: "deepseek-v4-flash"
+    provider: deepseek
+    input_usd_per_mtok: 0.15
+    output_usd_per_mtok: 0.60
+    cache_read_usd_per_mtok: 0.003
+    cache_write_usd_per_mtok: 0.15
+
+  - pattern: "deepseek-v4-pro"
+    provider: deepseek
+    input_usd_per_mtok: 0.66
+    output_usd_per_mtok: 1.98
+    cache_read_usd_per_mtok: 0.022
+    cache_write_usd_per_mtok: 0.66
+
+  # MiniMax (M2/M2.1/M2.5/M2.7/M3) оплачивается по подписке ($20/мес), а не
+  # по токенам, поэтому токен-цен здесь нет: подписку учитывает
+  # Project.config["economics"]["subscriptions"] (см. economics_summary).
+  # clinepass ($10/мес) и plusvibe (free) — тоже подписки, не токены.
+

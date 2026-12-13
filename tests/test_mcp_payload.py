@@ -568,7 +568,14 @@ async def test_change_status_ack_names_the_next_steps(big_project: str) -> None:
     """The ack carries ``next``; a separate ``get_workflow`` call is a wasted turn."""
 
     target = (await _page(big_project, limit=1))[0]["id"]
-    await _call("update_task", {"item_id": target, "estimate_hours": 2.0})
+    await _call(
+        "update_task",
+        {
+            "item_id": target,
+            "estimate_hours": 2.0,
+            "acceptance_criteria": "- [ ] done",
+        },
+    )
 
     result = await _call(
         "change_status", {"item_id": target, "target_status": "ready", "note": "pick it up"}
@@ -591,7 +598,14 @@ async def test_bulk_change_status_answers_twenty_items_in_one_reply(
         "change_status",
         {
             "items": [
-                {"item_id": item_id, "status": "ready", "patch": {"estimate_hours": 1.0}}
+                {
+                    "item_id": item_id,
+                    "status": "ready",
+                    "patch": {
+                        "estimate_hours": 1.0,
+                        "acceptance_criteria": "- [ ] done",
+                    },
+                }
                 for item_id in ids
             ]
         },

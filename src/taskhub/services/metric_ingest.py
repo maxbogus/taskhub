@@ -1,21 +1,18 @@
 """Metric ingestion from Cline task history and manual ``log_activity`` (M4).
 
-Cline stores one folder per task under
-``~/.config/Code/User/globalStorage/saoudrizwan.claude-dev/tasks``. Each task
-has ``task_metadata.json`` (files in context) and
-``api_conversation_history.json`` (messages with ``ts``, ``modelInfo`` and
-``metrics.tokens``/``metrics.cost``). This module ports the donor scanner and
-adds model extraction and per-project sessions.
+The pure Cline reading (task folders, token/cost/model extraction, repo
+mapping) lives in the shared ``cline-to-opencode`` kit; this module keeps the
+database side: project mapping, sessions, metrics and reports.
 """
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from cline_to_opencode.history import scan_tasks
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -31,78 +28,6 @@ from taskhub.models import (
     Session as WorkSession,
 )
 from taskhub.repo.projects import get_project_by_slug
-
-ACTIVE_GAP_SEC = int(os.environ.get("CLINE_ACTIVE_GAP_SEC", "300"))
-DEFAULT_TASKS_ROOT = Path(
-    os.environ.get(
-        "CLINE_TASKS_ROOT",
-        "~/.config/Code/User/globalStorage/saoudrizwan.claude-dev/tasks",
-    )
-).expanduser()
-
-SKIP_DIRS = {
-    "",
-    ".config",
-    "Code",
-    "User",
-    "globalStorage",
-    "saoudrizwan.claude-dev",
-    "tasks",
-    "Repositories",
-    "projects",
-    "dev",
-}
-
-
-def _home_aliases() -> set[str]:
-    """Path components that may stand for the current user's home directory."""
-
-    aliases = {"home", "Users", "user", "~"}
-    aliases.add(Path.home().name)
-    for env_var in ("USER", "USERNAME", "LOGNAME"):
-        value = os.environ.get(env_var, "").strip()
-        if value:
-            aliases.add(value)
-    extra = os.environ.get("CLINE_HOME_ALIASES", "")
-    aliases.update(part.strip() for part in extra.split(",") if part.strip())
-    return aliases
-
-
-HOME_ALIASES = _home_aliases()
-
-
-@dataclass
-class ModelUsage:
-    model: str
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
-    cache_read_tokens: int = 0
-    cost_usd: float = 0.0
-    messages: int = 0
-    active_ms: int = 0
-    duration_ms: int = 0
-
-
-@dataclass
-class TaskAnalysis:
-    task_id: str
-    repos_touched: list[str] = field(default_factory=list)
-    subdirs_touched: list[str] = field(default_factory=list)
-    started_at: datetime | None = None
-    ended_at: datetime | None = None
-    duration_ms: int = 0
-    active_ms: int = 0
-    message_count: int = 0
-    models: dict[str, ModelUsage] = field(default_factory=dict)
-
-    @property
-    def primary_model(self) -> str | None:
-        if not self.models:
-            return None
-        return max(
-            self.models.values(),
-            key=lambda usage: (usage.messages, usage.prompt_tokens + usage.completion_tokens),
-        ).model
 
 
 @dataclass
@@ -125,143 +50,6 @@ class IngestReport:
             "errors": self.errors,
             "projects": self.projects,
         }
-
-
-def safe_json_load(path: Path) -> Any | None:
-    import json
-
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-        if not text.strip():
-            return None
-        return json.loads(text)
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
-        return None
-
-
-def ts_to_dt(ts: int | float | None) -> datetime | None:
-    if ts is None:
-        return None
-    try:
-        return datetime.fromtimestamp(float(ts) / 1000.0, tz=UTC).replace(tzinfo=None)
-    except (ValueError, OSError):
-        return None
-
-
-def _active_seconds(ts_list_ms: list[int]) -> float:
-    """Sum of within-gap intervals; gaps above the threshold split sessions."""
-
-    total = 0.0
-    for index in range(1, len(ts_list_ms)):
-        diff = (ts_list_ms[index] - ts_list_ms[index - 1]) / 1000.0
-        if 0 < diff <= ACTIVE_GAP_SEC:
-            total += diff
-    return total
-
-
-def _extract_repos_and_subdirs(
-    files_in_context: list[dict[str, Any]],
-) -> tuple[set[str], set[str]]:
-    repos: set[str] = set()
-    subdirs: set[str] = set()
-    for entry in files_in_context:
-        path = str(entry.get("path", ""))
-        parts = path.lstrip("/").split("/")
-        index = 0
-        while index < len(parts) and (parts[index] in HOME_ALIASES or parts[index] in SKIP_DIRS):
-            index += 1
-        if index >= len(parts):
-            continue
-        repo = parts[index]
-        repos.add(repo)
-        if len(parts) > index + 1:
-            subdirs.add("/".join(parts[index + 1 :]))
-    return repos, subdirs
-
-
-def _model_from_message(message: dict[str, Any]) -> str:
-    info = message.get("modelInfo")
-    if isinstance(info, dict):
-        return str(info.get("modelId") or info.get("model") or "unknown")
-    return str(message.get("model") or "unknown")
-
-
-def analyze_task(task_folder: Path) -> TaskAnalysis | None:
-    """Analyse one Cline task folder; return None when unusable."""
-
-    metadata = safe_json_load(task_folder / "task_metadata.json")
-    conversation = safe_json_load(task_folder / "api_conversation_history.json")
-    if metadata is None or not isinstance(conversation, list):
-        return None
-
-    repos, subdirs = _extract_repos_and_subdirs(metadata.get("files_in_context", []))
-    timestamps: list[int] = sorted(
-        int(message["ts"])
-        for message in conversation
-        if isinstance(message.get("ts"), (int, float))
-    )
-
-    models: dict[str, ModelUsage] = {}
-    per_model_ts: dict[str, list[int]] = {}
-    for message in conversation:
-        message_metrics = message.get("metrics")
-        model_info = message.get("modelInfo")
-        if not isinstance(message_metrics, dict) and not isinstance(model_info, dict):
-            # user/tool messages carry no model or token metrics
-            continue
-        model = _model_from_message(message)
-        usage = models.setdefault(model, ModelUsage(model=model))
-        metrics = message_metrics if isinstance(message_metrics, dict) else {}
-        tokens = metrics.get("tokens") or {}
-        usage.prompt_tokens += int(tokens.get("prompt", 0) or 0)
-        usage.completion_tokens += int(tokens.get("completion", 0) or 0)
-        usage.cache_read_tokens += int(tokens.get("cached", 0) or 0)
-        usage.cost_usd += float(metrics.get("cost", 0.0) or 0.0)
-        usage.messages += 1
-        ts = message.get("ts")
-        if isinstance(ts, (int, float)):
-            per_model_ts.setdefault(model, []).append(int(ts))
-
-    for model, stamps in per_model_ts.items():
-        ordered = sorted(stamps)
-        if len(ordered) >= 2:
-            usage = models[model]
-            usage.duration_ms = ordered[-1] - ordered[0]
-            usage.active_ms = int(_active_seconds(ordered) * 1000)
-
-    return TaskAnalysis(
-        task_id=task_folder.name,
-        repos_touched=sorted(repos),
-        subdirs_touched=sorted(subdirs),
-        started_at=ts_to_dt(timestamps[0]) if timestamps else None,
-        ended_at=ts_to_dt(timestamps[-1]) if timestamps else None,
-        duration_ms=(timestamps[-1] - timestamps[0] if len(timestamps) >= 2 else 0),
-        active_ms=(int(_active_seconds(timestamps) * 1000) if len(timestamps) >= 2 else 0),
-        message_count=len(conversation),
-        models=models,
-    )
-
-
-def scan_tasks(
-    tasks_root: Path | str | None = None, limit: int | None = None
-) -> list[TaskAnalysis]:
-    """Scan Cline task folders, newest first."""
-
-    root = Path(tasks_root).expanduser() if tasks_root is not None else DEFAULT_TASKS_ROOT
-    if not root.is_dir():
-        return []
-
-    results: list[TaskAnalysis] = []
-    for entry in sorted(root.iterdir(), reverse=True):
-        if not entry.is_dir() or not entry.name.isdigit():
-            continue
-        analysis = analyze_task(entry)
-        if analysis is None:
-            continue
-        results.append(analysis)
-        if limit is not None and len(results) >= limit:
-            break
-    return results
 
 
 async def ingest_cline_tasks(

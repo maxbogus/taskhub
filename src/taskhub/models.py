@@ -377,6 +377,27 @@ class ModelPrice(Base):
         )
 
 
+class Subscription(Base):
+    """A flat monthly AI subscription — not billed per token (M11).
+
+    MiniMax, clinepass and similar plans cost a fixed amount per month
+    regardless of tokens. Stored as **micro-USD per month** (integers), keyed
+    by ``provider`` (one active plan per provider) and applied globally, so
+    every project carries the same monthly baseline. ``archived_at``
+    soft-archives a cancelled plan instead of deleting it.
+    """
+
+    __tablename__ = "subscription"
+    __table_args__ = (UniqueConstraint("provider", name="uq_subscription_provider"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    provider: Mapped[str] = mapped_column(String(120), index=True)
+    usd_per_month_micro: Mapped[int] = mapped_column(Integer, default=0)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
 class Session(Base):
     __tablename__ = "session"
 

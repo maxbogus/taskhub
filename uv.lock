@@ -168,6 +168,20 @@ wheels = [
 ]
 
 [[package]]
+name = "cline-to-opencode"
+version = "0.1.0"
+source = { directory = "../common/cline-to-opencode" }
+
+[package.metadata]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "mypy", specifier = ">=1.10" },
+    { name = "pytest", specifier = ">=8.0" },
+    { name = "ruff", specifier = ">=0.6" },
+]
+
+[[package]]
 name = "colorama"
 version = "0.4.6"
 source = { registry = "https://pypi.org/simple" }
@@ -901,6 +915,7 @@ dependencies = [
     { name = "aiosqlite" },
     { name = "alembic" },
     { name = "asyncpg" },
+    { name = "cline-to-opencode" },
     { name = "fastapi" },
     { name = "mcp" },
     { name = "numpy" },
@@ -928,6 +943,7 @@ requires-dist = [
     { name = "aiosqlite", specifier = ">=0.20" },
     { name = "alembic", specifier = ">=1.13" },
     { name = "asyncpg", specifier = ">=0.29" },
+    { name = "cline-to-opencode", directory = "../common/cline-to-opencode" },
     { name = "fastapi", specifier = ">=0.115" },
     { name = "mcp", specifier = ">=1.0,<2" },
     { name = "mypy", marker = "extra == 'dev'", specifier = "==2.4.1" },

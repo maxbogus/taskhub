@@ -9,22 +9,32 @@
   body { margin:0; font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; background:#0d1117; color:#c9d1d9; }
   header { display:flex; align-items:center; gap:12px; padding:12px 20px; border-bottom:1px solid #21262d; }
   h1 { font-size:16px; margin:0; }
-  main { display:grid; grid-template-columns:280px 1fr; min-height:calc(100vh - 49px); }
-  aside { border-right:1px solid #21262d; padding:12px; overflow:auto; }
-  section { padding:16px 20px; overflow:auto; }
+  h2 { font-size:15px; margin:10px 0 8px; color:#58a6ff; }
+  h3 { font-size:13px; margin:16px 0 6px; color:#58a6ff; }
+  main { padding:16px 20px; }
   button { background:#21262d; color:#c9d1d9; border:1px solid #30363d; border-radius:6px; padding:4px 10px; cursor:pointer; font:inherit; }
   button:hover { background:#30363d; }
   select, input { background:#0d1117; color:#c9d1d9; border:1px solid #30363d; border-radius:6px; padding:4px 8px; font:inherit; }
-  .proj { padding:8px; border-radius:6px; cursor:pointer; }
-  .proj:hover, .proj.active { background:#161b22; }
   .muted { color:#8b949e; }
   .pill { display:inline-block; padding:1px 8px; border-radius:999px; background:#161b22; border:1px solid #30363d; margin:2px; font-size:12px; }
-  table { border-collapse:collapse; width:100%; }
+  table { border-collapse:collapse; width:100%; margin-top:8px; }
   th, td { text-align:left; padding:6px 8px; border-bottom:1px solid #21262d; }
   th { color:#8b949e; font-weight:600; }
-  h2 { font-size:14px; margin:20px 0 8px; color:#58a6ff; }
   code { color:#79c0ff; }
   .bad { color:#f85149; }
+  .crumbs { margin-bottom:6px; }
+  .crumbs a { color:#58a6ff; text-decoration:none; }
+  .proj-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:12px; margin-top:12px; }
+  .card { display:block; text-decoration:none; background:#161b22; border:1px solid #30363d; border-radius:8px; padding:12px; }
+  .card:hover { border-color:#58a6ff; }
+  .card-title { font-size:15px; margin-bottom:2px; }
+  .progress { height:6px; background:#21262d; border-radius:3px; margin:8px 0; overflow:hidden; }
+  .progress > div { height:100%; background:#3fb950; }
+  .tabs { display:flex; gap:6px; margin:14px 0; flex-wrap:wrap; }
+  .tabs button.active { background:#1f6feb; border-color:#1f6feb; color:#fff; }
+  .gantt-scroll { overflow:auto; border:1px solid #21262d; border-radius:6px; }
+  .gantt-scroll svg { display:block; }
+  .gantt-legend { margin:8px 0; }
   .cost { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:8px; margin:8px 0; }
   .cost .kpi { background:#161b22; border:1px solid #30363d; border-radius:6px; padding:8px 10px; }
   .cost .kpi .label { color:#8b949e; font-size:11px; text-transform:uppercase; letter-spacing:.04em; }
@@ -35,6 +45,8 @@
   .burn .bar { background:#58a6ff; border-radius:2px 2px 0 0; min-height:2px; flex:1 1 auto; }
   .burn .bar.empty { background:#21262d; }
   .hint { color:#d29922; font-size:12px; margin:6px 0; }
+  .pform { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin:8px 0; }
+  .pform input { width:160px; }
 </style>
 </head>
 <body>
@@ -42,15 +54,11 @@
   <h1>TaskHub</h1>
   <span class="muted" id="status">loading…</span>
   <button onclick="refresh()">Refresh</button>
+  <button onclick="syncMetrics()">Sync</button>
+  <button onclick="location.hash='#/prices'">Prices</button>
   <button onclick="askToken()">Token</button>
 </header>
-<main>
-  <aside>
-  <input id="filter" placeholder="filter projects…" oninput="renderProjects(this.value)" style="width:100%;box-sizing:border-box;margin-bottom:8px" />
-  <div id="projects"></div>
-</aside>
-  <section id="detail"><p class="muted">Select a project.</p></section>
-</main>
+<main id="view"></main>
 <script>
 const $ = (id) => document.getElementById(id);
 // Values below come from the database (model names, project titles), so
@@ -60,39 +68,36 @@ const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (ch) => ({
 }[ch]));
 const money = (value) => {
   if (value === null || value === undefined) return "—";
-  const num = Number(value);
-  if (!Number.isFinite(num)) return "—";
-  return num < 0.01 && num > 0 ? `$${num.toFixed(4)}` : `$${num.toFixed(2)}`;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "—";
+  return n < 0.01 && n > 0 ? `$${n.toFixed(4)}` : `$${n.toFixed(2)}`;
 };
 const num = (value) => {
   if (value === null || value === undefined) return "—";
   return Number(value).toLocaleString("en-US");
 };
-// Work and reference nodes share one table, so the type is a badge.
 const typeBadge = (value) => `<span class="pill">${esc(value || "task")}</span>`;
-const STATUSES = ["", "backlog", "ready", "in_progress", "blocked", "review", "done", "cancelled", "archived"];
+const STATUS_COLORS = {
+  backlog: "#8b949e", ready: "#58a6ff", in_progress: "#d29922",
+  blocked: "#f85149", review: "#a371f7", done: "#3fb950",
+  cancelled: "#6e7681", archived: "#484f58",
+};
 let allProjects = [];
-let current = null;
-let currentStatus = "";
-// Requirements are reference nodes: off by default, the same as the API.
-let showRequirements = false;
+let currentTab = "tasks";
+let P = null;
 
 // The API can be protected by a token (TASKHUB_TOKEN). When it is, the
 // dashboard asks for it once and keeps it for the session.
 const TOKEN_KEY = "taskhub.token";
-
 function apiToken() {
-  try { return window.sessionStorage.getItem(TOKEN_KEY) || ""; }
-  catch (e) { return ""; }
+  try { return window.sessionStorage.getItem(TOKEN_KEY) || ""; } catch (e) { return ""; }
 }
-
 function setApiToken(value) {
   try {
     if (value) window.sessionStorage.setItem(TOKEN_KEY, value);
     else window.sessionStorage.removeItem(TOKEN_KEY);
   } catch (e) { /* storage is unavailable: the token is simply not kept */ }
 }
-
 async function api(path) {
   const headers = {};
   const token = apiToken();
@@ -102,75 +107,394 @@ async function api(path) {
   if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
   return res.json();
 }
-
 function askToken() {
   const value = window.prompt("TaskHub API token (leave empty if none is set):", apiToken());
   if (value === null) return;
   setApiToken(value.trim());
   refresh();
 }
-
-function renderProjects(filter = "") {
-  const needle = filter.trim().toLowerCase();
-  const visible = allProjects.filter(p =>
-    !needle || p.slug.toLowerCase().includes(needle) || (p.name || "").toLowerCase().includes(needle));
-  $("projects").innerHTML = visible.map(p =>
-    `<div class="proj ${p.slug === current ? "active" : ""}" onclick="selectProject('${p.slug}')">
-       <div><code>${p.slug}</code></div>
-       <div class="muted">${Object.entries(p.by_status).map(([k, v]) => `${k}:${v}`).join(" ")}</div>
-     </div>`).join("") || '<p class="muted">No projects.</p>';
+async function postApi(path) {
+  const headers = {};
+  const token = apiToken();
+  if (token) headers["X-TaskHub-Token"] = token;
+  const res = await fetch(path, { method: "POST", headers });
+  if (res.status === 401) throw new Error("401 token required");
+  if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+  return res.json();
+}
+async function syncMetrics() {
+  const dry = window.confirm("Preview only (dry run)?\nOK = preview only, Cancel = apply and write.");
+  try {
+    $("status").textContent = dry ? "scanning (preview)…" : "syncing metrics…";
+    const res = await postApi(`/api/metrics/ingest?dry_run=${dry}`);
+    if (res.status === "skipped") {
+      $("status").textContent = "sync: another ingest is running — skipped";
+      return;
+    }
+    const parts = [
+      `scanned ${res.scanned ?? 0}`,
+      `new ${res.sessions_created ?? 0}`,
+      `updated ${res.sessions_updated ?? 0}`,
+      `metrics ${res.metrics_written ?? 0}`,
+      `skipped ${res.skipped ?? 0}`,
+    ];
+    if (!dry) await refresh();
+    $("status").textContent = "sync done · " + parts.join(" · ");
+  } catch (e) { showError(e); }
+}
+function showError(e) {
+  $("status").textContent = e.message === "401 token required"
+    ? "token required — click Token" : "error: " + e.message;
+  $("view").innerHTML = `<p class="bad">${esc(e.message)}</p>`;
 }
 
+function parseRoute() {
+  const hash = location.hash.replace(/^#/, "");
+  if (hash === "/prices") return { view: "prices" };
+  if (hash.startsWith("/p/")) return { view: "project", slug: decodeURIComponent(hash.slice(3)) };
+  return { view: "list" };
+}
 async function refresh() {
+  const route = parseRoute();
+  if (route.view === "prices") await renderPrices();
+  else if (route.view === "project") await renderProject(route.slug);
+  else await renderList();
+}
+
+async function renderList() {
   try {
     allProjects = await api("/api/projects");
     $("status").textContent = `${allProjects.length} projects`;
-    renderProjects($("filter") ? $("filter").value : "");
-    if (current) await loadDetail();
-  } catch (e) {
-    $("status").textContent = e.message === "401 token required"
-      ? "token required — click Token"
-      : "error: " + e.message;
+    $("view").innerHTML = `<div class="proj-grid">${allProjects.map(projectCard).join("") || '<p class="muted">No projects.</p>'}</div>`;
+  } catch (e) { showError(e); }
+}
+
+function projectCard(p) {
+  const byStatus = p.by_status || {};
+  const total = Object.values(byStatus).reduce((a, b) => a + b, 0);
+  const done = (byStatus.done || 0) + (byStatus.archived || 0);
+  const open = Math.max(0, total - done);
+  const pct = total ? Math.round((done / total) * 100) : 0;
+  const pills = Object.entries(byStatus).filter(([, v]) => v).map(([k, v]) =>
+    `<span class="pill" style="border-color:${STATUS_COLORS[k] || "#30363d"}">${esc(k)} ${v}</span>`).join("");
+  return `<a class="card" href="#/p/${encodeURIComponent(p.slug)}">
+    <div class="card-title">${esc(p.name || p.slug)}</div>
+    <div class="muted">${esc(p.slug)}</div>
+    <div class="progress"><div style="width:${pct}%"></div></div>
+    <div class="muted">${done}/${total} done · ${open} open</div>
+    <div>${pills || '<span class="muted">no items</span>'}</div>
+  </a>`;
+}
+
+async function renderPrices() {
+  try {
+    const [prices, subs] = await Promise.all([api("/api/prices"), api("/api/subscriptions")]);
+    $("status").textContent = `${prices.length} price rows`;
+    const priceRows = prices.map(p => `<tr>
+      <td><code>${esc(p.pattern)}</code></td>
+      <td>${esc(p.provider || "—")}</td>
+      <td>${esc(p.input_usd_per_mtok)}</td>
+      <td>${esc(p.output_usd_per_mtok)}</td>
+      <td>${esc(p.cache_read_usd_per_mtok)}</td>
+      <td>${esc(p.cache_write_usd_per_mtok)}</td>
+      <td>${esc(p.source)}${p.valid_to ? " · closed" : ""}</td>
+    </tr>`).join("");
+    const subRows = subs.map(s => `<tr>
+      <td>${esc(s.provider)}</td>
+      <td>${money(s.usd_per_month)}/mo</td>
+      <td><button onclick="deleteSub('${esc(s.provider)}')">delete</button></td>
+    </tr>`).join("");
+    $("view").innerHTML = `
+      <div class="crumbs"><a href="#/">← projects</a></div>
+      <h2>Prices</h2>
+      <div class="tabs">
+        <button onclick="syncPrices()">Sync from prices.yaml</button>
+        <button onclick="refresh()">Reload</button>
+      </div>
+      <table>
+        <tr><th>pattern</th><th>provider</th><th>input</th><th>output</th><th>cache read</th><th>cache write</th><th>source</th></tr>
+        ${priceRows || '<tr><td colspan="7" class="muted">no prices</td></tr>'}
+      </table>
+
+      <h3>Add / update a price ($ per 1M tokens)</h3>
+      <div class="pform">
+        <input id="pp" placeholder="pattern e.g. deepseek-v4-flash" />
+        <input id="pprov" placeholder="provider" />
+        <input id="pin" type="number" step="0.000001" placeholder="input" />
+        <input id="pout" type="number" step="0.000001" placeholder="output" />
+        <input id="pcr" type="number" step="0.000001" placeholder="cache read" />
+        <input id="pcw" type="number" step="0.000001" placeholder="cache write" />
+        <button onclick="addPrice()">Save price</button>
+      </div>
+
+      <h3>Subscriptions ($ per month, global)</h3>
+      <table>
+        <tr><th>provider</th><th>per month</th><th></th></tr>
+        ${subRows || '<tr><td colspan="3" class="muted">none</td></tr>'}
+      </table>
+      <div class="pform">
+        <input id="sp" placeholder="provider e.g. minimax" />
+        <input id="sm" type="number" step="0.01" placeholder="usd / month" />
+        <button onclick="addSub()">Save subscription</button>
+      </div>`;
+  } catch (e) { showError(e); }
+}
+
+const readNum = (id) => { const v = $(id).value.trim(); return v === "" ? 0 : Number(v); };
+
+async function postJson(path, body, method = "POST") {
+  const headers = {};
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const token = apiToken();
+  if (token) headers["X-TaskHub-Token"] = token;
+  const res = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  if (res.status === 401) throw new Error("401 token required");
+  if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+  return res.json();
+}
+
+async function syncPrices() {
+  try {
+    const r = await postJson("/api/prices/sync?dry_run=false");
+    $("status").textContent = `synced: created ${r.created}, updated ${r.updated}, unchanged ${r.unchanged}`;
+    await refresh();
+  } catch (e) { showError(e); }
+}
+
+async function addPrice() {
+  try {
+    await postJson("/api/prices", {
+      pattern: $("pp").value.trim(),
+      provider: $("pprov").value.trim() || null,
+      input_usd_per_mtok: readNum("pin"),
+      output_usd_per_mtok: readNum("pout"),
+      cache_read_usd_per_mtok: readNum("pcr"),
+      cache_write_usd_per_mtok: readNum("pcw"),
+    });
+    await refresh();
+  } catch (e) { showError(e); }
+}
+
+async function addSub() {
+  try {
+    await postJson("/api/subscriptions", {
+      provider: $("sp").value.trim(),
+      usd_per_month: readNum("sm"),
+    });
+    await refresh();
+  } catch (e) { showError(e); }
+}
+
+async function deleteSub(provider) {
+  try {
+    await postJson(`/api/subscriptions/${encodeURIComponent(provider)}`, undefined, "DELETE");
+    await refresh();
+  } catch (e) { showError(e); }
+}
+
+async function renderProject(slug) {
+  $("status").textContent = "loading…";
+  try {
+    const [status, items, timeline, claims, docs, summary, series, rows] = await Promise.all([
+      api(`/api/projects/${slug}/status`),
+      api(`/api/projects/${slug}/items?limit=1000`),
+      api(`/api/projects/${slug}/timeline`).catch(() => null),
+      api(`/api/projects/${slug}/claims`).catch(() => []),
+      api(`/api/projects/${slug}/documents`).catch(() => []),
+      api(`/api/economics/summary?project=${encodeURIComponent(slug)}`).catch(() => null),
+      api(`/api/economics/series?project=${encodeURIComponent(slug)}&bucket=day`).catch(() => null),
+      api(`/api/economics?project=${encodeURIComponent(slug)}&group_by=model`).catch(() => []),
+    ]);
+    P = { slug, status, items, timeline, claims, docs, summary, series, rows };
+    $("status").textContent = slug;
+    renderProjectBody();
+  } catch (e) { showError(e); }
+}
+
+function setTab(id) { currentTab = id; renderProjectBody(); }
+
+function renderProjectBody() {
+  if (!P) return;
+  const { status, items, timeline, claims, docs, summary, series, rows } = P;
+  const f = status.forecast || {};
+  const p = status.progress || {};
+  const byStatus = status.by_status || {};
+  const tabs = [["tasks", "Tasks"], ["timeline", "Timeline"], ["cost", "Cost"], ["meta", "Claims/Docs"]];
+  const header = `
+    <div class="crumbs"><a href="#/">← projects</a></div>
+    <h2>${esc(P.slug)}</h2>
+    <div>${Object.entries(byStatus).map(([k, v]) => `<span class="pill" style="border-color:${STATUS_COLORS[k] || "#30363d"}">${esc(k)} ${v}</span>`).join("")}</div>
+    <div class="muted">CPI ${p.cpi ?? "—"} · SPI ${p.spi ?? "—"} · EAC ${p.eac_hours != null ? p.eac_hours + "h" : "—"} · forecast p50 ${f.p50 ?? "—"} / p90 ${f.p90 ?? "—"} days</div>
+    <div class="tabs">${tabs.map(([id, label]) => `<button class="${id === currentTab ? "active" : ""}" onclick="setTab('${id}')">${label}</button>`).join("")}</div>`;
+  let body = "";
+  if (currentTab === "timeline") body = renderGantt(timeline);
+  else if (currentTab === "cost") body = renderCost(summary, series, rows);
+  else if (currentTab === "meta") body = renderMeta(claims, docs);
+  else body = renderTasks(items);
+  $("view").innerHTML = `<div class="project">${header}${body}</div>`;
+}
+
+function renderTasks(items) {
+  const list = items || [];
+  const rowsHtml = list.map(i => `<tr>
+    <td><span class="pill" style="border-color:${STATUS_COLORS[i.status] || "#30363d"}">${esc(i.status)}</span></td>
+    <td>${typeBadge(i.type)}</td>
+    <td>${esc(i.priority)}</td>
+    <td>${esc(i.title)}</td>
+    <td>${i.estimate_hours ?? "—"}</td>
+    <td>${i.due_at ? esc(String(i.due_at).slice(0, 10)) : "—"}</td>
+  </tr>`).join("");
+  return `<p class="muted">${list.length} items</p>
+    <table><tr><th>status</th><th>type</th><th>p</th><th>title</th><th>estimate</th><th>due</th></tr>${rowsHtml}</table>`;
+}
+
+function renderMeta(claims, docs) {
+  const c = claims || [], d = docs || [];
+  return `<h3>Active claims (${c.length})</h3>
+    <div>${c.map(x => `<span class="pill">${esc((x.agent || {}).name || x.agent_id)} → ${esc((x.item || {}).title || x.work_item_id)}</span>`).join("") || '<span class="muted">none</span>'}</div>
+    <h3>Documents (${d.length})</h3>
+    <div>${d.map(x => `<span class="pill">${esc(x.type)}/${esc(x.slug)} v${x.version}</span>`).join("") || '<span class="muted">none</span>'}</div>`;
+}
+
+const DAY_MS = 86400000;
+const startOfDay = (ms) => { const d = new Date(ms); d.setHours(0, 0, 0, 0); return d.getTime(); };
+const parseDay = (s) => (s ? new Date(String(s).length <= 10 ? s + "T00:00:00" : s).getTime() : NaN);
+
+function renderGantt(timeline) {
+  if (!timeline || !Array.isArray(timeline.items) || !timeline.items.length) {
+    return `<p class="muted">No items for a timeline.</p>`;
   }
+  const items = timeline.items.filter(i => i.start && i.end
+    && !Number.isNaN(parseDay(i.start)) && !Number.isNaN(parseDay(i.end)));
+  if (!items.length) return `<p class="muted">No dated items.</p>`;
+  const nowMs = parseDay(timeline.now);
+  let minMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  let maxMs = minMs;
+  for (const it of items) {
+    minMs = Math.min(minMs, parseDay(it.start));
+    maxMs = Math.max(maxMs, parseDay(it.end));
+    const due = parseDay(it.due_at);
+    if (Number.isFinite(due)) { minMs = Math.min(minMs, due); maxMs = Math.max(maxMs, due); }
+  }
+  minMs = startOfDay(minMs);
+  maxMs = startOfDay(maxMs) + DAY_MS;
+  const days = Math.max(1, Math.round((maxMs - minMs) / DAY_MS));
+  const leftPad = 240, topPad = 34, rowH = 22;
+  let dayW = days > 180 ? 5 : days > 90 ? 7 : days > 45 ? 11 : 18;
+  // Stretch the day column so the chart fills the page width instead of
+  // hugging the left edge as a narrow, orphaned SVG on short timelines.
+  const availW = Math.max(480, (window.innerWidth || 1200) - 48);
+  if (leftPad + days * dayW + 24 < availW) {
+    dayW = (availW - leftPad - 24) / days;
+  }
+  const width = leftPad + days * dayW + 24;
+  const height = topPad + items.length * rowH + 12;
+  const x = (t) => leftPad + ((t - minMs) / DAY_MS) * dayW;
+  const rowById = {};
+  items.forEach((it, idx) => { rowById[it.id] = idx; });
+
+  let grid = "", monthLabels = "";
+  for (let t = minMs; t < maxMs; t += DAY_MS) {
+    const d = new Date(t);
+    const cx = x(t);
+    if (d.getDate() === 1) {
+      grid += `<line x1="${cx}" y1="${topPad}" x2="${cx}" y2="${height - 12}" stroke="#21262d"/>`;
+      monthLabels += `<text x="${cx + 3}" y="16" fill="#8b949e" font-size="11">${d.toLocaleString("en", { month: "short", year: "2-digit" })}</text>`;
+    } else if (d.getDay() === 1) {
+      grid += `<line x1="${cx}" y1="${topPad}" x2="${cx}" y2="${height - 12}" stroke="#161b22"/>`;
+    }
+  }
+  const todayX = x(Number.isFinite(nowMs) ? nowMs : Date.now());
+  const todayLine = `<line x1="${todayX}" y1="${topPad - 6}" x2="${todayX}" y2="${height - 12}" stroke="#f85149" stroke-dasharray="3 3"/><text x="${todayX + 3}" y="10" fill="#f85149" font-size="10">today</text>`;
+
+  const rowsHtml = items.map((it, idx) => {
+    const bx = x(parseDay(it.start));
+    const bw = Math.max(4, x(parseDay(it.end)) - bx);
+    const y = topPad + idx * rowH;
+    const color = STATUS_COLORS[it.status] || "#8b949e";
+    const dueX = parseDay(it.due_at);
+    const due = Number.isFinite(dueX)
+      ? `<line x1="${x(dueX)}" y1="${y + 2}" x2="${x(dueX)}" y2="${y + rowH - 2}" stroke="#f0883e" stroke-width="1.5"/>` : "";
+    const label = it.title.length > 34 ? it.title.slice(0, 33) + "…" : it.title;
+    return `<text x="${leftPad - 8}" y="${y + rowH / 2 + 4}" text-anchor="end" fill="#c9d1d9" font-size="11">${esc(label)}</text>
+      <rect x="${bx}" y="${y + 4}" width="${bw}" height="${rowH - 8}" rx="3" fill="${color}"><title>${esc(it.title)} (${esc(it.status)}${it.planned ? ", planned" : ""})</title></rect>${due}`;
+  }).join("");
+
+  const edges = (timeline.edges || []).filter(e => rowById[e.from] !== undefined && rowById[e.to] !== undefined);
+  const edgePaths = edges.map(e => {
+    const fi = rowById[e.from], ti = rowById[e.to];
+    const x1 = x(parseDay(items[fi].end)), y1 = topPad + fi * rowH + rowH / 2;
+    const x2 = x(parseDay(items[ti].start)), y2 = topPad + ti * rowH + rowH / 2;
+    const midX = Math.max(x1 + 8, x2 - 8);
+    return `<path d="M ${x1} ${y1} L ${midX} ${y1} L ${midX} ${y2} L ${x2} ${y2}" fill="none" stroke="#484f58" stroke-width="1" marker-end="url(#arrow)"/>`;
+  }).join("");
+
+  const legend = Object.entries(STATUS_COLORS).map(([k, c]) => `<span class="pill" style="border-color:${c}">${esc(k)}</span>`).join("");
+  return `<div class="gantt-legend">${legend}</div>
+    <div class="gantt-scroll"><svg width="${width}" height="${height}" xmlns="http://www.w3.org/2000/svg">
+      <defs><marker id="arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 z" fill="#484f58"/></marker></defs>
+      ${grid}${todayLine}${rowsHtml}${edgePaths}${monthLabels}
+    </svg></div>`;
 }
 
 function renderCost(summary, series, rows) {
-  const money_ = summary ? summary.total_cost_usd : null;
+  const totalCost = summary ? summary.total_cost_usd : null;
+  const reported = summary ? summary.reported_cost_usd : null;
+  const activeHours = summary ? summary.active_hours : null;
+  const subPerMonth = summary ? summary.subscription_cost_usd_per_month : null;
+  const subMonths = summary ? summary.subscription_months : null;
+  const subCost = summary ? summary.subscription_cost_usd : null;
   const baseline = summary ? summary.baseline_human_cost_usd : null;
   const savings = summary ? summary.savings_usd : null;
   const rate = summary ? summary.human_rate_usd_per_hour : null;
   const roi = summary ? summary.roi : null;
   const unpriced = (summary && summary.unpriced_models) || [];
-
+  const hours = (value) => {
+    const n = Number(value);
+    return value === null || value === undefined || !Number.isFinite(n) ? "—" : `${n.toFixed(1)} h`;
+  };
+  const cachePct = (row) => {
+    const total = Number(row.total_tokens) || 0;
+    const hit = Number(row.cache_read_tokens) || 0;
+    return total > 0 ? `${Math.round((hit / total) * 100)}%` : "—";
+  };
   const kpi = (label, value, cls = "") =>
     `<div class="kpi"><div class="label">${esc(label)}</div><div class="value ${cls}">${value}</div></div>`;
-
+  const subLabel = subCost
+    ? `${money(subPerMonth)}/mo${subMonths && subMonths > 1 ? ` × ${subMonths}` : ""}`
+    : "\u2014";
   const kpis = [
-    kpi("total cost", money(money_)),
-    kpi("human rate", rate ? `${money(rate)}/h` : "—"),
+    kpi("total cost", money(totalCost)),
+    kpi("reported cost", money(reported)),
+    kpi("subscriptions", subLabel),
+    kpi("session time", hours(activeHours)),
+    kpi("human rate", rate ? `${money(rate)}/h` : "\u2014"),
     kpi("human baseline", money(baseline)),
     kpi("savings", money(savings), savings > 0 ? "good" : ""),
-    kpi("roi", roi === null || roi === undefined ? "—" : `${Math.round(roi * 100)}%`,
+    kpi("roi", roi === null || roi === undefined ? "\u2014" : `${Math.round(roi * 100)}%`,
         roi > 0 ? "good" : "warn"),
   ].join("");
-
   let hint = "";
   if (unpriced.length) {
-    hint = `<p class="hint">Unpriced models (cost not counted): ${unpriced.map(esc).join(", ")}. Set a price to make the total trustworthy.</p>`;
+    const subNote = subPerMonth
+      ? " Subscription-billed models (MiniMax, …) are counted as flat subscriptions instead."
+      : " Set a token price to make the total trustworthy.";
+    hint = `<p class="hint">No token price: ${unpriced.map(esc).join(", ")}.${subNote}</p>`;
   } else if (!rows || !rows.length) {
     hint = `<p class="hint">No agent usage recorded yet. Prices are not configured — run <code>taskhub prices sync --no-dry-run</code>.</p>`;
   }
-
   const table = (rows || []).length ? `
-      <table><tr><th>model</th><th>tokens</th><th>token cost</th><th>reported</th><th>sessions</th></tr>
+      <table><tr><th>model</th><th>total tokens</th><th>cache read</th><th>cache write</th><th>token cost</th><th>reported</th><th>active</th><th>sessions</th></tr>
       ${rows.map(r => `<tr>
         <td>${esc(r.key)}${r.unpriced ? ' <span class="pill">unpriced</span>' : ""}</td>
         <td>${num(r.total_tokens)}</td>
+        <td>${num(r.cache_read_tokens)} <span class="muted">(${cachePct(r)})</span></td>
+        <td>${num(r.cache_write_tokens)}</td>
         <td>${money(r.token_cost_usd)}</td>
         <td>${money(r.reported_cost_usd)}</td>
+        <td>${hours(r.active_hours)}</td>
         <td>${num(r.sessions)}</td>
       </tr>`).join("")}</table>` : "";
-
   const points = (series && series.points) || [];
   const max = Math.max(...points.map(p => Number(p.total_cost_usd) || 0), 0);
   const burn = points.length ? `
@@ -180,65 +504,11 @@ function renderCost(summary, series, rows) {
         return `<div class="bar ${value > 0 ? "" : "empty"}" style="height:${height}px" title="${esc(p.bucket)}: ${money(value)}"></div>`;
       }).join("")}</div>
       <div class="muted">burn ${money(series.burn_usd_per_day)}/day · ${money(series.burn_usd_per_week)}/week · ${esc(series.bucket)}</div>` : "";
-
   return `<h2>Cost</h2><div class="cost">${kpis}</div>${hint}${table}${burn}`;
 }
 
-function setStatus(value) { currentStatus = value; loadDetail(); }
-
-function setShowRequirements(value) { showRequirements = value; loadDetail(); }
-
-async function selectProject(slug) {
-  current = slug;
-  renderProjects($("filter") ? $("filter").value : "");
-  await loadDetail();
-}
-
-async function loadDetail() {
-  if (!current) return;
-  const slug = current;
-  try {
-    const params = new URLSearchParams({ limit: "200" });
-    if (currentStatus) params.set("status", currentStatus);
-    if (showRequirements) params.set("include_requirements", "true");
-    const page = `?${params}`;
-    const [status, items, claims, docs, summary, series, rows] = await Promise.all([
-      api(`/api/projects/${slug}/status`),
-      api(`/api/projects/${slug}/items${page}`),
-      api(`/api/projects/${slug}/claims`),
-      api(`/api/projects/${slug}/documents`),
-      api(`/api/economics/summary?project=${encodeURIComponent(slug)}`).catch(() => null),
-      api(`/api/economics/series?project=${encodeURIComponent(slug)}&bucket=day`).catch(() => null),
-      api(`/api/economics?project=${encodeURIComponent(slug)}&group_by=model`).catch(() => []),
-    ]);
-    const f = status.forecast || {};
-    const p = status.progress || {};
-    const options = STATUSES.map(
-      s => `<option value="${s}" ${s === currentStatus ? "selected" : ""}>${s || "all statuses"}</option>`
-    ).join("");
-    $("detail").innerHTML = `
-      <h2>${slug}</h2>
-      <div>${Object.entries(status.by_status || {}).map(([k, v]) => `<span class="pill">${k} ${v}</span>`).join("")}</div>
-      <h2>Progress</h2>
-      <div class="muted">CPI ${p.cpi ?? "—"} · SPI ${p.spi ?? "—"} · EAC ${p.eac_hours ?? "—"}h · forecast p50 ${f.p50 ?? "—"} / p90 ${f.p90 ?? "—"} days</div>
-      ${renderCost(summary, series, rows)}
-      <h2>Items (${items.length})</h2>
-      <div style="margin-bottom:8px;display:flex;gap:12px;align-items:center">
-        <select onchange="setStatus(this.value)">${options}</select>
-        <label class="muted"><input type="checkbox" ${showRequirements ? "checked" : ""} onchange="setShowRequirements(this.checked)" /> requirements</label>
-      </div>
-      <table><tr><th>status</th><th>type</th><th>p</th><th>title</th><th>estimate</th></tr>
-      ${items.map(i => `<tr><td>${esc(i.status)}</td><td>${typeBadge(i.type)}</td><td>${esc(i.priority)}</td><td>${esc(i.title)}</td><td>${i.estimate_hours ?? "—"}</td></tr>`).join("")}</table>
-      <h2>Active claims (${claims.length})</h2>
-      <div>${claims.map(c => `<span class="pill">${(c.agent || {}).name || c.agent_id} → ${(c.item || {}).title || c.work_item_id}</span>`).join("") || '<span class="muted">none</span>'}</div>
-      <h2>Documents (${docs.length})</h2>
-      <div>${docs.map(d => `<span class="pill">${d.type}/${d.slug} v${d.version}</span>`).join("") || '<span class="muted">none</span>'}</div>
-    `;
-  } catch (e) { $("detail").innerHTML = `<p class="bad">${e.message}</p>`; }
-}
-
+window.addEventListener("hashchange", refresh);
 refresh();
-setInterval(refresh, 15000);
 </script>
 </body>
 </html>

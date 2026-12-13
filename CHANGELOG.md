@@ -8,6 +8,21 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **Flat monthly AI subscriptions.** A `subscription` table stores one active
+  plan per provider as micro-USD/month (soft-archive on cancel);
+  `economics_summary` folds it into the total as a global flat cost on top of the
+  per-token estimate. Exposed over REST (`/api/subscriptions`) and the dashboard
+  cost panel.
+- **Computed plan-vs-actual timeline (Gantt).** `services/timeline.py` draws
+  finished work from its real timestamps and lays out open work back-to-back from
+  `now` by one virtual worker in dependency order (planned rows flagged
+  `planned: true`). Served at `GET /api/projects/{slug}/timeline` and MCP
+  `project_timeline`, rendered full-width in the dashboard.
+- **Cross-process singleton ingest.** `services/ingest_lock.py` takes a POSIX file
+  lock next to the database, so the web and the MCP server never scan the Cline
+  history at the same time; the loser reports `skipped`.
+- **Dashboard refresh.** A routed single-page UI with Tasks / Timeline / Cost /
+  Claims-Docs tabs, a startup price sync and a background start-up ingest.
 - **Bulk task operations.** The task tools answer a list as well as a row:
   `get_task(ids=[...])` → `{items, missing, count}`, `update_task(items=[...])`,
   `link_tasks(edges=[{from, to, type?}])`, `add_note(notes=[...])` and

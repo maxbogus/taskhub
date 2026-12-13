@@ -23,6 +23,7 @@ dependencies = [
     "sqlalchemy[asyncio]>=2.0.30",
     "aiosqlite>=0.20",
     "asyncpg>=0.29",
+    "cline-to-opencode==0.1.0",
     "alembic>=1.13",
     "mcp>=1.0,<2",
     "numpy>=1.26,<2.0",
@@ -76,6 +77,12 @@ include = [
     "/LICENSE",
     "/Makefile",
 ]
+
+# The Cline task-history scanner lives in the shared kit (the kit already reads
+# Cline session files): one implementation, two consumers. A path source while
+# the kit is 0.x; the pin is the contract, the source flips to a git tag later.
+[tool.uv.sources]
+cline-to-opencode = { path = "../common/cline-to-opencode" }
 
 [tool.ruff]
 line-length = 100

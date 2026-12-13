@@ -27,9 +27,12 @@ async def test_ready_gate_requires_estimate_and_rice(session: AsyncSession) -> N
 
     assert any("estimate_hours" in error for error in errors)
     assert any("meta.rice" in error for error in errors)
+    assert any("acceptance_criteria" in error for error in errors)
 
 
-async def test_ready_gate_passes_with_estimate_and_rice(session: AsyncSession) -> None:
+async def test_ready_gate_passes_with_estimate_rice_and_acceptance(
+    session: AsyncSession,
+) -> None:
     project = await create_project(session, slug="p", name="P", root_path="/tmp/p")
     item = await create_item(
         session,
@@ -37,6 +40,7 @@ async def test_ready_gate_passes_with_estimate_and_rice(session: AsyncSession) -
         title="Task",
         estimate_hours=4.0,
         meta={"rice": {"score": 60}},
+        acceptance_criteria="- [ ] done",
     )
     await session.commit()
 
@@ -73,7 +77,11 @@ def _ready(item_id: str, hours: float = 2.0) -> dict[str, object]:
     return {
         "item_id": item_id,
         "status": "ready",
-        "patch": {"estimate_hours": hours, "meta": {"rice": {"R": 1}}},
+        "patch": {
+            "estimate_hours": hours,
+            "meta": {"rice": {"R": 1}},
+            "acceptance_criteria": "- [ ] done",
+        },
     }
 
 
@@ -87,6 +95,7 @@ async def test_single_change_reports_allowed_next(session: AsyncSession) -> None
         title="Ready task",
         estimate_hours=2.0,
         meta={"rice": {"R": 1}},
+        acceptance_criteria="- [ ] done",
     )
     await session.commit()
 

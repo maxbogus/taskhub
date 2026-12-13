@@ -93,9 +93,7 @@ from taskhub.services.gates import (
 from taskhub.services.gates import (
     workflow_info as workflow_info_service,
 )
-from taskhub.services.metric_ingest import (
-    ingest_cline_tasks,
-)
+from taskhub.services.ingest_lock import run_ingest_once as run_ingest_once_service
 from taskhub.services.metric_ingest import (
     log_activity as log_activity_service,
 )
@@ -137,6 +135,7 @@ from taskhub.services.templates import (
 from taskhub.services.templates import (
     import_templates as import_templates_service,
 )
+from taskhub.services.timeline import build_timeline as build_timeline_service
 
 
 def _parse_dt(value: str | None) -> datetime | None:
@@ -912,6 +911,20 @@ async def project_status(project_slug: str) -> dict[str, Any]:
         }
 
 
+async def project_timeline(project_slug: str) -> dict[str, Any]:
+    """Plan-vs-actual Gantt rows and dependency edges for one project.
+
+    Finished work carries its real dates; open work is a computed plan laid out
+    from today by estimate and dependency, so ``planned`` marks the difference.
+    """
+
+    async with session_scope() as session:
+        project = await get_project_by_slug(session, project_slug)
+        if project is None:
+            raise ValueError(f"project '{project_slug}' not found")
+        return await build_timeline_service(session, project)
+
+
 async def evaluate_project(project_slug: str, n_iterations: int = 2000) -> dict[str, Any]:
     """Full project evaluation: RICE, EVM, Monte Carlo and health."""
 
@@ -975,19 +988,14 @@ async def ingest_metrics(
     limit: int | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Ingest Cline task history into sessions and metrics."""
+    """Ingest Cline task history into sessions and metrics (singleton)."""
 
-    async with session_scope() as session:
-        report = await ingest_cline_tasks(
-            session,
-            project_slug=project_slug,
-            tasks_root=Path(tasks_root).expanduser() if tasks_root else None,
-            limit=limit,
-            dry_run=dry_run,
-        )
-        payload = report.to_dict()
-        payload["dry_run"] = dry_run
-        return payload
+    return await run_ingest_once_service(
+        project_slug=project_slug,
+        tasks_root=tasks_root,
+        limit=limit,
+        dry_run=dry_run,
+    )
 
 
 async def log_activity(
@@ -1909,8 +1917,9 @@ async def set_project_economics(
     human_rate_usd_per_hour: float | None = None,
     error_cost_usd: float | None = None,
     supervision_cost_usd: float | None = None,
+    subscriptions: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Set the money rates of a project (human rate, error price, supervision)."""
+    """Set project money rates and flat subscriptions."""
 
     async with session_scope() as session:
         project = await get_project_by_slug(session, project_slug)
@@ -1922,6 +1931,7 @@ async def set_project_economics(
             human_rate_usd_per_hour=human_rate_usd_per_hour,
             error_cost_usd=error_cost_usd,
             supervision_cost_usd=supervision_cost_usd,
+            subscriptions=subscriptions,
         )
         await add_audit_note(
             session,
@@ -1935,6 +1945,7 @@ async def set_project_economics(
             "human_rate_usd_per_hour": rates.get("human_rate_usd_per_hour"),
             "error_cost_usd": rates.get("error_cost_usd"),
             "supervision_cost_usd": rates.get("supervision_cost_usd"),
+            "subscriptions": rates.get("subscriptions", []),
         }
 
 

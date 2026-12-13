@@ -171,3 +171,34 @@ async def test_add_audit_note_writes_decision(session: AsyncSession) -> None:
     assert note.kind is NoteKind.decision
     rows = list((await session.execute(select(Note))).scalars().all())
     assert len(rows) == 1
+
+
+async def test_set_project_rates_stores_subscriptions(session: AsyncSession) -> None:
+    """Flat monthly subscriptions are written to the project config."""
+    project = await create_project(session, slug="p", name="P", root_path="/tmp/p")
+
+    rates = await set_project_rates(
+        session,
+        project,
+        subscriptions=[
+            {"provider": "minimax", "usd_per_month": 20.0},
+            {"provider": "clinepass", "usd_per_month": 10.0},
+        ],
+    )
+    await session.commit()
+
+    assert rates["subscriptions"] == [
+        {"provider": "minimax", "usd_per_month": 20.0},
+        {"provider": "clinepass", "usd_per_month": 10.0},
+    ]
+    assert project.config["economics"]["subscriptions"][0]["provider"] == "minimax"
+
+
+async def test_set_project_rates_rejects_negative_subscription(session: AsyncSession) -> None:
+    """A negative subscription amount is rejected at the boundary."""
+    project = await create_project(session, slug="p", name="P", root_path="/tmp/p")
+
+    with pytest.raises(ValueError):
+        await set_project_rates(
+            session, project, subscriptions=[{"provider": "minimax", "usd_per_month": -1.0}]
+        )

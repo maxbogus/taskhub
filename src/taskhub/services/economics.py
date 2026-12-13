@@ -27,7 +27,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from taskhub.config import get_settings
@@ -44,6 +44,7 @@ from taskhub.services.cost_estimator import (
     usage_from_metric,
 )
 from taskhub.services.evm import EVMCalculator
+from taskhub.services.subscriptions import global_subscriptions
 
 #: Grouping keys accepted by :func:`economics_report`.
 GROUP_BY_KEYS = ("model", "agent", "task", "project")
@@ -63,6 +64,8 @@ class Rates:
     error_cost_usd: Decimal
     supervision_cost_usd: Decimal
     source: str
+    #: ``(provider, usd_per_month)`` flat subscriptions (MiniMax, clinepass, ...).
+    subscriptions: tuple[tuple[str, Decimal], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Return the rates as a plain dictionary."""
@@ -71,6 +74,10 @@ class Rates:
             "error_cost_usd": float(self.error_cost_usd),
             "supervision_cost_usd": float(self.supervision_cost_usd),
             "source": self.source,
+            "subscriptions": [
+                {"provider": provider, "usd_per_month": float(amount)}
+                for provider, amount in self.subscriptions
+            ],
         }
 
 
@@ -116,6 +123,36 @@ def _decimal(value: Any, default: str = "0") -> Decimal:
     return Decimal(str(value))
 
 
+def _parse_subscriptions(raw: Any) -> tuple[tuple[str, Decimal], ...]:
+    """Read flat monthly subscriptions from ``Project.config["economics"]``.
+
+    Each entry is ``{"provider": "minimax", "usd_per_month": 20}``. Entries
+    with a non-positive amount are dropped — a zero subscription is noise.
+    """
+    if not isinstance(raw, list):
+        return ()
+    parsed: list[tuple[str, Decimal]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        provider = str(item.get("provider") or "unknown")
+        amount = _decimal(item.get("usd_per_month"))
+        if amount > 0:
+            parsed.append((provider, amount))
+    return tuple(parsed)
+
+
+def _merge_subscriptions(
+    global_subs: tuple[tuple[str, Decimal], ...],
+    project_subs: tuple[tuple[str, Decimal], ...],
+) -> tuple[tuple[str, Decimal], ...]:
+    """Merge global and per-project subscriptions; the project wins per provider."""
+
+    merged: dict[str, Decimal] = {provider: amount for provider, amount in global_subs}
+    merged.update({provider: amount for provider, amount in project_subs})
+    return tuple(sorted(merged.items()))
+
+
 def resolve_rates(project: Project | None) -> Rates:
     """Resolve the money rates for a project.
 
@@ -135,6 +172,7 @@ def resolve_rates(project: Project | None) -> Rates:
     supervision = Decimal(str(settings.supervision_cost_usd))
     source = "settings"
 
+    subscriptions: tuple[tuple[str, Decimal], ...] = ()
     if project is not None and project.config:
         raw = project.config.get("economics")
         if isinstance(raw, dict):
@@ -145,12 +183,14 @@ def resolve_rates(project: Project | None) -> Rates:
                 error_rate = _decimal(raw["error_cost_usd"])
             if raw.get("supervision_cost_usd") is not None:
                 supervision = _decimal(raw["supervision_cost_usd"])
+            subscriptions = _parse_subscriptions(raw.get("subscriptions"))
 
     return Rates(
         human_rate_usd_per_hour=human_rate,
         error_cost_usd=error_rate,
         supervision_cost_usd=supervision,
         source=source,
+        subscriptions=subscriptions,
     )
 
 
@@ -370,6 +410,32 @@ async def economics_report(
     return result
 
 
+async def _subscription_months(
+    session: AsyncSession, project: Project | None, since: datetime | None
+) -> int:
+    """How many month-buckets the metrics span (at least one).
+
+    Subscriptions are flat monthly costs, so a project used over three months
+    carries three months of subscription. The span comes from the recorded
+    metrics; a project without metrics counts as one month.
+    """
+
+    if project is None:
+        return 1
+    stmt = (
+        select(func.min(Metric.recorded_at), func.max(Metric.recorded_at))
+        .join(WorkSession, Metric.session_id == WorkSession.id)
+        .where(WorkSession.project_id == project.id)
+    )
+    if since is not None:
+        stmt = stmt.where(Metric.recorded_at >= since)
+    first, last = (await session.execute(stmt)).one()
+    if first is None or last is None:
+        return 0
+    days = max((last - first).days, 0)
+    return max(1, (days + 29) // 30)
+
+
 async def economics_summary(
     session: AsyncSession,
     *,
@@ -394,12 +460,18 @@ async def economics_summary(
         raise ValueError(f"project '{project_slug}' not found")
 
     rates = resolve_rates(project)
+    subscriptions = _merge_subscriptions(await global_subscriptions(session), rates.subscriptions)
     rows = await economics_report(session, project_slug=project_slug, group_by="model", since=since)
 
     token_cost = sum(Decimal(str(row["token_cost_usd"] or 0.0)) for row in rows)
     reported_cost = sum(Decimal(str(row["reported_cost_usd"])) for row in rows)
     error_cost = sum(Decimal(str(row["error_cost_usd"])) for row in rows)
-    total_cost = token_cost + error_cost
+    subscription_per_month = sum((amount for _provider, amount in subscriptions), Decimal("0"))
+    subscription_months = (
+        await _subscription_months(session, project, since) if subscription_per_month > 0 else 1
+    )
+    subscription_cost = subscription_per_month * subscription_months
+    total_cost = token_cost + error_cost + subscription_cost
 
     failures = sum(int(row["failures"]) for row in rows)
     metrics = sum(int(row["metrics"]) for row in rows)
@@ -454,6 +526,13 @@ async def economics_summary(
         "token_cost_usd": round(float(token_cost), 6),
         "error_cost_usd": round(float(error_cost), 6),
         "supervision_cost_usd": round(float(rates.supervision_cost_usd), 6),
+        "subscription_cost_usd": round(float(subscription_cost), 6),
+        "subscription_cost_usd_per_month": round(float(subscription_per_month), 6),
+        "subscription_months": subscription_months,
+        "subscriptions": [
+            {"provider": provider, "usd_per_month": round(float(amount), 6)}
+            for provider, amount in subscriptions
+        ],
         "total_cost_usd": round(float(total_cost), 6),
         "reported_cost_usd": round(float(reported_cost), 6),
         "human_equivalent_cost_usd": round(

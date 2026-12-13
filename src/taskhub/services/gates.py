@@ -109,6 +109,45 @@ def _flow_config(project: Project) -> dict[str, Any]:
     return flow if isinstance(flow, dict) else {}
 
 
+def _auto_close_enabled(project: Project) -> bool:
+    """Whether the project lets an agent close ``review -> done`` on evidence."""
+
+    return bool(_flow_config(project).get("auto_close_review"))
+
+
+def _verification_satisfied(item: WorkItem) -> bool:
+    """Whether ``meta.verification`` proves the acceptance criteria are met.
+
+    The contract is deliberately explicit and deterministic: ``passed`` must be
+    ``True`` and ``refs`` must name at least one piece of evidence (a test run,
+    a metric id, an artifact). Prose alone is not evidence, so a missing or
+    empty list fails the gate.
+    """
+
+    verification = (item.meta or {}).get("verification")
+    if not isinstance(verification, Mapping):
+        return False
+    if verification.get("passed") is not True:
+        return False
+    refs = verification.get("refs")
+    if not isinstance(refs, Sequence) or isinstance(refs, (str, bytes)):
+        return False
+    return len(refs) > 0
+
+
+def _auto_close_transition(
+    project: Project, role: AgentRole, item: WorkItem, target: WorkStatus
+) -> bool:
+    """Whether ``role`` may reach ``target`` as an evidence-gated auto-close."""
+
+    return (
+        role is AgentRole.agent
+        and item.status is WorkStatus.review
+        and target is WorkStatus.done
+        and _auto_close_enabled(project)
+    )
+
+
 def allowed_targets(project: Project, role: AgentRole, current: WorkStatus) -> set[WorkStatus]:
     """Return roles' allowed target statuses, with project overrides."""
 
@@ -151,8 +190,20 @@ async def blocking_items(session: AsyncSession, item_id: str) -> list[str]:
     return list((await session.execute(stmt)).scalars().all())
 
 
-async def gate_errors(session: AsyncSession, item: WorkItem, target: WorkStatus) -> list[str]:
-    """Return human-readable gate failures for a target status."""
+async def gate_errors(
+    session: AsyncSession,
+    item: WorkItem,
+    target: WorkStatus,
+    *,
+    project: Project | None = None,
+    role: AgentRole | None = None,
+) -> list[str]:
+    """Return human-readable gate failures for a target status.
+
+    ``project`` and ``role`` are optional so the backwards-compatible helpers
+    keep their two-argument form; the auto-close gate needs them to know whether
+    a project opted in and whether the caller is the agent being auto-closed.
+    """
 
     if item.type is WorkItemType.requirement:
         # Requirements are reference data: no estimate, RICE or acceptance
@@ -173,10 +224,24 @@ async def gate_errors(session: AsyncSession, item: WorkItem, target: WorkStatus)
             errors.append("estimate_hours must be set before moving to ready")
         if not (item.meta or {}).get("rice"):
             errors.append("meta.rice must be set before moving to ready")
+        if not item.acceptance_criteria:
+            errors.append("acceptance_criteria must be set before ready")
     if target is WorkStatus.review and item.started_at is None:
         errors.append("item must be started before review")
-    if target is WorkStatus.done and not item.acceptance_criteria:
-        errors.append("acceptance_criteria must be set before done")
+    if target is WorkStatus.done:
+        if not item.acceptance_criteria:
+            errors.append("acceptance_criteria must be set before done")
+        if (
+            role is AgentRole.agent
+            and item.status is WorkStatus.review
+            and project is not None
+            and _auto_close_enabled(project)
+            and not _verification_satisfied(item)
+        ):
+            errors.append(
+                "meta.verification (passed=true + refs) must prove acceptance "
+                "before auto-closing review -> done"
+            )
     return errors
 
 
@@ -216,11 +281,14 @@ def _assert_transition(
 ) -> None:
     """Raise when the role may not move the item away from its current status."""
 
-    if target not in allowed_targets(project, role_enum, item.status):
-        raise FlowError(
-            f"transition {item.status.value} -> {target.value} "
-            f"is not allowed for role {role_enum.value}"
-        )
+    if target in allowed_targets(project, role_enum, item.status):
+        return
+    if _auto_close_transition(project, role_enum, item, target):
+        return
+    raise FlowError(
+        f"transition {item.status.value} -> {target.value} "
+        f"is not allowed for role {role_enum.value}"
+    )
 
 
 def _allowed_sorted(project: Project, role_enum: AgentRole, status: WorkStatus) -> tuple[str, ...]:
@@ -294,7 +362,7 @@ async def change_status(
 
     _assert_transition(project, role_enum, item, target)
 
-    errors = await gate_errors(session, item, target)
+    errors = await gate_errors(session, item, target, project=project, role=role_enum)
     if errors:
         raise FlowError("; ".join(errors))
 
@@ -353,10 +421,14 @@ async def workflow_info(session: AsyncSession, item_id: str, role: str = "agent"
     if project is None:
         raise FlowError(f"project '{item.project_id}' not found")
 
-    allowed = allowed_targets(project, role_enum, item.status)
+    allowed = set(allowed_targets(project, role_enum, item.status))
+    if _auto_close_transition(project, role_enum, item, WorkStatus.done):
+        allowed.add(WorkStatus.done)
     gates: dict[str, list[str]] = {}
     for target in sorted(allowed, key=lambda status: status.value):
-        gates[target.value] = await gate_errors(session, item, target)
+        gates[target.value] = await gate_errors(
+            session, item, target, project=project, role=role_enum
+        )
 
     return {
         "item_id": item.id,
@@ -417,7 +489,7 @@ async def _change_one(
         )
         if target is not item.status:
             _assert_transition(project, role_enum, item, target)
-            errors = await gate_errors(session, shadow, target)
+            errors = await gate_errors(session, shadow, target, project=project, role=role_enum)
             if errors:
                 raise FlowError("; ".join(errors))
         record: dict[str, Any] = {

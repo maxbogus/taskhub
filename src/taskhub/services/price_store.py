@@ -259,6 +259,7 @@ async def set_project_rates(
     human_rate_usd_per_hour: float | None = None,
     error_cost_usd: float | None = None,
     supervision_cost_usd: float | None = None,
+    subscriptions: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Update the economics rates of a project.
 
@@ -272,12 +273,15 @@ async def set_project_rates(
         human_rate_usd_per_hour: New human hourly rate.
         error_cost_usd: New penalty per failed run.
         supervision_cost_usd: New flat supervision cost.
+        subscriptions: Flat monthly subscriptions, each
+            ``{"provider": str, "usd_per_month": float}`` (MiniMax, clinepass).
 
     Returns:
         The rates now in force.
 
     Raises:
-        ValueError: A rate is negative or the human rate is zero.
+        ValueError: A rate is negative, the human rate is zero, or a
+            subscription amount is negative.
     """
     if human_rate_usd_per_hour is not None and human_rate_usd_per_hour <= 0:
         raise ValueError("human_rate_usd_per_hour must be greater than zero")
@@ -285,6 +289,18 @@ async def set_project_rates(
         raise ValueError("error_cost_usd must not be negative")
     if supervision_cost_usd is not None and supervision_cost_usd < 0:
         raise ValueError("supervision_cost_usd must not be negative")
+
+    cleaned_subs: list[dict[str, Any]] | None = None
+    if subscriptions is not None:
+        cleaned_subs = []
+        for item in subscriptions:
+            if not isinstance(item, dict):
+                raise ValueError("each subscription must be an object")
+            provider = str(item.get("provider") or "unknown")
+            amount = item.get("usd_per_month", 0)
+            if float(amount) < 0:
+                raise ValueError("usd_per_month must not be negative")
+            cleaned_subs.append({"provider": provider, "usd_per_month": float(amount)})
 
     config = dict(project.config or {})
     economics = dict(config.get("economics") or {})
@@ -294,6 +310,8 @@ async def set_project_rates(
         economics["error_cost_usd"] = error_cost_usd
     if supervision_cost_usd is not None:
         economics["supervision_cost_usd"] = supervision_cost_usd
+    if cleaned_subs is not None:
+        economics["subscriptions"] = cleaned_subs
     config["economics"] = economics
     project.config = config
     await session.flush()

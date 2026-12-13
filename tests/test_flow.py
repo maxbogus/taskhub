@@ -22,7 +22,7 @@ async def _project(session: AsyncSession, slug: str = "p"):
     return project
 
 
-async def test_ready_requires_estimate_and_rice(session: AsyncSession) -> None:
+async def test_ready_requires_estimate_rice_and_acceptance(session: AsyncSession) -> None:
     project = await _project(session)
     item = await create_item(session, project_id=project.id, title="Task")
     await session.commit()
@@ -32,6 +32,7 @@ async def test_ready_requires_estimate_and_rice(session: AsyncSession) -> None:
 
     item.estimate_hours = 4.0
     item.meta = RICE
+    item.acceptance_criteria = "- [ ] done"
     await session.commit()
 
     result = await change_status(session, item.id, "ready", role="agent", actor="cline-agent")
@@ -83,6 +84,7 @@ async def test_archived_dependency_does_not_block(session: AsyncSession) -> None
         title="Blocked",
         estimate_hours=4.0,
         meta=RICE,
+        acceptance_criteria="- [ ] done",
     )
     await add_dependency(session, from_id=blocker.id, to_id=blocked.id)
     await session.commit()
@@ -113,6 +115,7 @@ async def test_cancelled_dependency_does_not_block(session: AsyncSession) -> Non
         title="Blocked",
         estimate_hours=4.0,
         meta=RICE,
+        acceptance_criteria="- [ ] done",
     )
     await add_dependency(session, from_id=blocker.id, to_id=blocked.id)
     await session.commit()
@@ -278,3 +281,111 @@ async def test_next_item_skips_a_live_blocker(session: AsyncSession) -> None:
 
     assert picked is not None
     assert picked.id == blocker.id
+
+
+async def test_agent_auto_closes_review_with_verification(session: AsyncSession) -> None:
+    """``review -> done`` by an agent passes when the project opts in and
+    ``meta.verification`` proves acceptance."""
+
+    project = await create_project(
+        session,
+        slug="auto",
+        name="Auto",
+        root_path="/tmp/auto",
+        config={"flow": {"auto_close_review": True}},
+    )
+    item = await create_item(
+        session,
+        project_id=project.id,
+        title="Auto close",
+        status=WorkStatus.review,
+        acceptance_criteria="- [ ] tests pass",
+        meta={
+            "verification": {
+                "source": "tests",
+                "passed": True,
+                "refs": ["pytest:tests/test_gates.py"],
+            }
+        },
+    )
+    item.started_at = datetime(2026, 1, 1, 10)
+    await session.commit()
+
+    result = await change_status(session, item.id, "done", role="agent", actor="cline-agent")
+    await session.commit()
+
+    assert result.to_status == "done"
+    assert item.status is WorkStatus.done
+    assert item.done_at is not None
+
+
+async def test_agent_auto_close_requires_verification(session: AsyncSession) -> None:
+    """The opt-in alone is not enough: without evidence the gate asks for it."""
+
+    project = await create_project(
+        session,
+        slug="auto",
+        name="Auto",
+        root_path="/tmp/auto",
+        config={"flow": {"auto_close_review": True}},
+    )
+    item = await create_item(
+        session,
+        project_id=project.id,
+        title="No evidence",
+        status=WorkStatus.review,
+        acceptance_criteria="- [ ] tests pass",
+    )
+    item.started_at = datetime(2026, 1, 1, 10)
+    await session.commit()
+
+    with pytest.raises(FlowError, match=r"meta\.verification"):
+        await change_status(session, item.id, "done", role="agent")
+
+
+async def test_agent_auto_close_needs_the_project_flag(session: AsyncSession) -> None:
+    """Evidence without the opt-in keeps the old rule: reviewer/human only."""
+
+    project = await _project(session)
+    item = await create_item(
+        session,
+        project_id=project.id,
+        title="No flag",
+        status=WorkStatus.review,
+        acceptance_criteria="- [ ] tests pass",
+        meta={"verification": {"passed": True, "refs": ["metric:1"]}},
+    )
+    item.started_at = datetime(2026, 1, 1, 10)
+    await session.commit()
+
+    with pytest.raises(FlowError, match="not allowed"):
+        await change_status(session, item.id, "done", role="agent")
+
+    result = await change_status(session, item.id, "done", role="reviewer")
+    assert result.to_status == "done"
+
+
+async def test_workflow_info_exposes_auto_close_gate(session: AsyncSession) -> None:
+    """Opt-in shows ``done`` as reachable and names the missing evidence."""
+
+    project = await create_project(
+        session,
+        slug="auto",
+        name="Auto",
+        root_path="/tmp/auto",
+        config={"flow": {"auto_close_review": True}},
+    )
+    item = await create_item(
+        session,
+        project_id=project.id,
+        title="Review me",
+        status=WorkStatus.review,
+        acceptance_criteria="- [ ] tests pass",
+    )
+    item.started_at = datetime(2026, 1, 1, 10)
+    await session.commit()
+
+    info = await workflow_info(session, item.id, "agent")
+
+    assert "done" in info["allowed"]
+    assert any("meta.verification" in error for error in info["gates"]["done"])

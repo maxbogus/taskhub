@@ -30,6 +30,7 @@ from taskhub.services.economics import (
     money_evm,
     resolve_rates,
 )
+from taskhub.services.subscriptions import upsert_subscription
 
 
 async def _seed(session: AsyncSession, *, slug: str = "p"):
@@ -453,3 +454,71 @@ async def test_cost_series_points_get_rub_twins(session: AsyncSession, monkeypat
     point = series["points"][0]
     assert point["total_cost_rub"] == pytest.approx(50.0)
     assert point["cumulative_rub"] == pytest.approx(50.0)
+
+
+async def test_summary_adds_monthly_subscriptions(session: AsyncSession) -> None:
+    """Flat monthly subscriptions are added to the total cost for the span."""
+    project, done, _open_item, agent = await _seed(session, slug="subs")
+    config = dict(project.config)
+    economics = dict(config.get("economics") or {})
+    economics["subscriptions"] = [
+        {"provider": "minimax", "usd_per_month": 20.0},
+        {"provider": "clinepass", "usd_per_month": 10.0},
+    ]
+    config["economics"] = economics
+    project.config = config
+    await session.flush()
+
+    await _add_metric(
+        session,
+        work_item_id=done.id,
+        agent_id=agent.id,
+        project_id=project.id,
+        model="MiniMax-M2.7",
+        prompt_tokens=1000,
+        recorded_at=datetime(2026, 1, 1, 10),
+    )
+    await _add_metric(
+        session,
+        work_item_id=done.id,
+        agent_id=agent.id,
+        project_id=project.id,
+        model="MiniMax-M2.7",
+        prompt_tokens=1000,
+        recorded_at=datetime(2026, 2, 25, 10),
+    )
+    await session.commit()
+
+    summary = await economics_summary(session, project_slug="subs")
+
+    assert summary["subscription_cost_usd_per_month"] == pytest.approx(30.0)
+    # 2026-01-01 .. 2026-02-25 is 55 days -> two month-buckets.
+    assert summary["subscription_months"] == 2
+    assert summary["subscription_cost_usd"] == pytest.approx(60.0)
+    # MiniMax is subscription-billed (unpriced as tokens), so total == subs.
+    assert summary["total_cost_usd"] == pytest.approx(60.0)
+    assert {item["provider"] for item in summary["subscriptions"]} == {"minimax", "clinepass"}
+
+
+async def test_summary_uses_global_subscriptions(session: AsyncSession) -> None:
+    """Global subscriptions stored in the table reach the summary total."""
+    project, done, _open_item, agent = await _seed(session, slug="gsubs")
+    await upsert_subscription(session, provider="minimax", usd_per_month=20.0)
+    await upsert_subscription(session, provider="clinepass", usd_per_month=10.0)
+    await _add_metric(
+        session,
+        work_item_id=done.id,
+        agent_id=agent.id,
+        project_id=project.id,
+        model="MiniMax-M2.7",
+        prompt_tokens=1000,
+        recorded_at=datetime(2026, 1, 1, 10),
+    )
+    await session.commit()
+
+    summary = await economics_summary(session, project_slug="gsubs")
+
+    assert summary["subscription_cost_usd_per_month"] == pytest.approx(30.0)
+    assert summary["subscription_months"] == 1
+    assert summary["subscription_cost_usd"] == pytest.approx(30.0)
+    assert {item["provider"] for item in summary["subscriptions"]} == {"minimax", "clinepass"}

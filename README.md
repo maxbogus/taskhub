@@ -6,6 +6,65 @@ Replaces scattered file backlogs (`*/ai/tasks/`, `*/docs/backlog/`,
 with one database and one workflow. Which files are collected is declared in
 `sources.yaml`; the per-folder map is `docs/COLLECTION_MAP.md`.
 
+## What is TaskHub
+
+TaskHub is a **local-first, MCP-native task hub**: one SQLite (or PostgreSQL)
+database that every agent and every tool shares instead of a pile of
+`BACKLOG.md`, `docs/backlog/` folders and `ledger/*.jsonl` files. Agents talk to
+it over MCP, humans over a REST API and a single-page dashboard, and both see the
+same rows, the same workflow and the same numbers.
+
+It does four things:
+
+1. **Tracks work** as a graph of tasks, subtasks and requirements with a
+   role-aware workflow (`backlog → ready → in_progress → review → done →
+   archived`), acceptance criteria and an audit note on every transition.
+2. **Collects what already exists** — task folders, roadmaps, root backlogs,
+   ledgers, handoffs and Cline memory — with an idempotent importer, so the files
+   stay the input and the database becomes the source of truth.
+3. **Measures the plan** — RICE prioritisation, EVM (CPI/SPI/EAC), a Monte Carlo
+   duration forecast and a computed plan-vs-actual timeline (Gantt).
+4. **Prices the agents** — token cost from a declarative price list, flat monthly
+   subscriptions, a human baseline, savings/ROI and a build-vs-buy money view
+   next to the hourly one.
+
+## Features
+
+- **One database, many processes.** The MCP server (stdio / streamable HTTP),
+  the REST API + dashboard and the CLI read and write the same schema; WAL keeps
+  the file usable while several clients are connected.
+- **MCP-first and token-thin.** A small tool surface with one-line descriptions,
+  compact single-copy replies, paged `list_tasks`, acks for writes, and bulk
+  forms (`get_task(ids)`, `update_task(items)`, `change_status(items)`) so one
+  call replaces a dozen round trips. Human ids like `PM-A2` resolve everywhere.
+- **Workflow with gates.** Role-aware transitions write an audit note; moving to
+  `ready`/`done` requires an estimate, RICE and verifiable acceptance criteria,
+  and `review → done` auto-closes only on a `meta.verification` proof.
+- **Graph of work.** Dependencies and `blocked_by` edges, requirements imported
+  from `idea-to-spec-framework` plans with coverage reporting, and supersede of a
+  re-run.
+- **Prioritisation and forecast.** RICE scoring, EVM (CPI/SPI/EAC/ETC/VAC,
+  `Decimal`), Monte Carlo p50/p90 duration and per-project health.
+- **Agent economics.** Declarative `prices.yaml` → `model_price` table (micro-USD
+  integers), flat monthly AI subscriptions, per-project human rates, token cost
+  vs reported cost kept apart, unpriced models reported (never zero-priced),
+  burn-rate series and a build-vs-buy money EVM; USD canonical, optional ruble
+  display twin.
+- **Idempotent collection.** Backlogs, `docs/ledger/*.jsonl`, `docs/HANDOFF.md`,
+  `docs/notes/`, `docs/sessions/`, `.clinerules/*-ledger*.md` and the global
+  `~/.cline/memory/*.jsonl`; every source declared in `sources.yaml` and upserted
+  by `(project, external_ref)`.
+- **Notes, documents, templates.** Decision/insight/blocker/handoff notes,
+  versioned documents, markdown templates with RICE frontmatter, and FTS-backed
+  note search that never changes the answers — only the speed.
+- **Multi-agent coordination.** TTL claim leases (`claim_task`/`renew_claim`/
+  `release_task`) where expired leases never block work.
+- **Registry hygiene.** Immutable slugs, `root_path` moves, duplicate/missing
+  detection and soft archive only — nothing is hard-deleted.
+- **Ops.** Online SQLite backup with retention, a multi-stage non-root Docker
+  image for web + MCP, `/healthz`, Prometheus metrics, and a three-layer eval of
+  the MCP tool contract (pytest + deterministic promptfoo replay + live calls).
+
 ## Status (M1–M11)
 
 M1: database schema, Alembic migrations, FastMCP server, scope resolution by
@@ -389,7 +448,7 @@ the tools are prefixed `mcp__taskhub__`.
 | Group | Tools |
 |---|---|
 | Tasks | `create_task`, `update_task`, `link_tasks`, `change_status`, `get_workflow`, `get_context`, `get_next_item`, `list_tasks` |
-| Projects | `list_projects`, `project_status`, `evaluate_project`, `forecast_project` |
+| Projects | `list_projects`, `project_status`, `evaluate_project`, `forecast_project`, `project_timeline` |
 | Import | `register_projects`, `import_backlog`, `import_all_backlogs`, `import_notes` |
 | Notes & docs | `add_note`, `search_notes`, `export_notes`, `upsert_document`, `get_document`, `list_documents` |
 | Templates | `list_templates`, `apply_template`, `import_templates` |
@@ -433,16 +492,20 @@ uv run taskhub-web          # FastAPI + dashboard on http://127.0.0.1:8000
 | `GET /healthz` | Liveness probe |
 | `GET /api/projects` | Projects with per-status counters |
 | `GET /api/projects/{slug}/status` | EVM, forecast and health |
+| `GET /api/projects/{slug}/timeline` | Plan-vs-actual rows + dependency edges for the Gantt view |
 | `GET /api/projects/{slug}/items?status=` | Work items (optionally filtered) |
 | `GET /api/projects/{slug}/documents?type=` | Documents (optionally filtered) |
 | `GET /api/projects/{slug}/claims` | Active claim leases |
 | `GET /api/claims` | Active claims across projects |
 | `GET /api/tasks/{id}` | Task context |
 | `GET /api/metrics?project=&group_by=` | Aggregated metrics |
+| `POST /api/metrics/ingest?dry_run=` | Singleton Cline ingest (preview or apply) |
 | `GET /api/economics?project=&group_by=` | Money view of the agent usage |
 | `GET /api/economics/summary?project=` | Totals, baseline, savings, ROI |
 | `GET /api/economics/series?project=&bucket=` | Burn-rate series |
-| `GET /` | Single-page dashboard (with the cost panel) |
+| `GET/POST /api/prices`, `POST /api/prices/close`, `POST /api/prices/sync` | Model price list |
+| `GET/POST /api/subscriptions`, `DELETE /api/subscriptions/{provider}` | Flat monthly AI subscriptions |
+| `GET /` | Single-page dashboard: tasks, timeline (Gantt), cost and claims/docs |
 
 ## Architecture
 
@@ -466,8 +529,8 @@ src/taskhub/
   services/       scope, prioritizer, gates, claims, documents, templates,
                   evm, forecast, metrics, evaluation, backlog_importer,
                   note_importer (ledgers/notes/memory), export (post digest),
-                  backup, metric_ingest,
-                  cost_estimator, economics, price_store
+                  backup, metric_ingest, ingest_lock, timeline,
+                  cost_estimator, economics, price_store, subscriptions
   prices.py       declarative model price list (prices.yaml)
   mcp/            FastMCP server, tools, resources
   api/            FastAPI REST + dashboard (static/index.html)
@@ -691,5 +754,7 @@ sync (`sync-projects`, `audit-projects`, `move-project`, `archive-project`,
 `discovery.exclude`) and the 2026-11 registry migration
 (`docs/PROJECT_SYNC.md`). M17 adds requirements as graph nodes
 (`WorkItemType.requirement`, graph reconciliation on import, requirement
-coverage) and `import-backlog`. Suggested follow-ups: note filtering in the
-dashboard and partitioned metrics for PostgreSQL.
+coverage) and `import-backlog`. Since M17: agent subscriptions as a global flat
+cost, a computed plan-vs-actual timeline (Gantt) served by the dashboard, and a
+cross-process singleton for Cline ingestion. Suggested follow-ups: note
+filtering in the dashboard and partitioned metrics for PostgreSQL.

@@ -18,6 +18,8 @@ than in the tools:
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from collections.abc import Sequence
 from typing import Any, cast
 
@@ -26,8 +28,12 @@ from mcp.types import CallToolResult, ContentBlock
 from mcp.types import Tool as MCPTool
 
 from taskhub.config import get_settings
+from taskhub.db import dispose_engine, init_db
 from taskhub.mcp import resources, tools
 from taskhub.mcp.reply import as_result, publish_description, squash_nullable, strip_titles
+from taskhub.services.ingest_lock import run_ingest_once
+
+logger = logging.getLogger(__name__)
 
 _settings = get_settings()
 
@@ -135,10 +141,27 @@ mcp.resource("project://{slug}/notes")(resources.project_notes)
 mcp.resource("project://{slug}/claims")(resources.project_claims)
 
 
+async def _startup_ingest() -> None:
+    """Run the singleton Cline ingest once at startup, then free the engine.
+
+    A fresh event loop runs before ``mcp.run`` creates its own, so the engine is
+    disposed here: pooled connections belong to the loop that opened them.
+    """
+
+    try:
+        await init_db()
+        await run_ingest_once()
+    except Exception:  # blind catch is deliberate: a scan must not block the server
+        logger.warning("startup ingest failed", exc_info=True)
+    finally:
+        await dispose_engine()
+
+
 def run() -> None:
     """Run the MCP server using the configured transport."""
 
     settings = get_settings()
+    asyncio.run(_startup_ingest())
     if settings.transport == "http":
         mcp.run(transport="streamable-http")
     else:

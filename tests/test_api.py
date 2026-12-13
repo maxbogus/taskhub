@@ -199,3 +199,32 @@ async def test_items_include_requirements_when_asked(client: AsyncClient) -> Non
     assert response.status_code == 200
     items = {item["title"]: item["type"] for item in response.json()}
     assert items["FR-1: login"] == "requirement"
+
+
+async def test_projects_include_names(client: AsyncClient) -> None:
+    """The dashboard list needs a human name and a stable ``by_status`` key."""
+
+    response = await client.get("/api/projects")
+
+    assert response.status_code == 200
+    project = response.json()[0]
+    assert project["name"] == "Demo"
+    assert "by_status" in project
+    assert "root_path" not in project
+
+
+async def test_timeline_endpoint(client: AsyncClient) -> None:
+    """The Gantt view gets plan-vs-actual rows and dependency edges."""
+
+    response = await client.get("/api/projects/demo/timeline")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["project"] == "demo"
+    assert body["now"]
+    titles = {item["title"] for item in body["items"]}
+    assert "First task" in titles
+    assert "FR-1: login" not in titles  # requirements are not scheduled
+    for item in body["items"]:
+        assert item["start"] and item["end"]
+    assert isinstance(body["edges"], list)
